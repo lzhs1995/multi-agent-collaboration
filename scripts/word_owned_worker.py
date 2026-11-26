@@ -1,0 +1,113 @@
+"""Worker-side adapter for a prepared, explicitly bound pure Word session.
+
+No CLI, queue mutation, application launch on import, or automatic retry. The
+registered controller authenticates its actor and admits a fresh ticket before
+calling this adapter. Its original locks and the service's own runtime module
+must be passed; a different lock namespace is not a supported configuration.
+"""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import uuid
+
+from word_owned_release import digest, need, path, validate_contract, validate_observation
+
+
+def pin(p):
+    p = path(str(p)); raw = p.read_bytes()
+    return dict(path=str(p), bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+
+
+def session_contract(session):
+    contract = dict(schema='word-owned-transaction-v1', run_id=session.run_id,
+                    owned_document=str(session.owned), frozen_output=str(session.frozen_pdf),
+                    input_sha256=session.result['input_sha256'])
+    validate_contract(contract)
+    return contract
+
+
+def plan_contract(source, output, *, run_id=None):
+    """Local preparation before request; child must use the same run_id.
+
+    Requires the separate Office constructor candidate accepting run_id. No
+    evidence directory or application is created here. The worker checks the
+    reconstructed session against this exact contract before any native work.
+    """
+    run_id = uuid.uuid4().hex if run_id is None else run_id
+    need(isinstance(run_id, str) and uuid.UUID(run_id).hex == run_id,
+         'CANONICAL_PREBOUND_RUN_ID_REQUIRED')
+    output = path(str(output))
+    source_pin = pin(path(str(source)))
+    evidence = output.parent / (output.stem + '.word-run-' + run_id[:8])
+    staging = Path.home() / 'Library/Containers/com.microsoft.Word/Data/Documents/wordrev-pdf' / run_id
+    contract = dict(schema='word-owned-transaction-v1', run_id=run_id,
+                    owned_document=str(staging / ('wordrev_' + run_id[:12] + '.docx')),
+                    frozen_output=str(evidence / 'native-output.pdf'), input_sha256=source_pin['sha256'])
+    validate_contract(contract)
+    return contract
+
+
+@contextmanager
+def existing_focus_lock(lock_path, identity):
+    """Never create a substitute lock or follow a changed configured path."""
+    p = path(str(lock_path))
+    need(p.resolve(strict=True) == p, 'ORIGINAL_FOCUS_LOCK_REQUIRED')
+    fd = os.open(p, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        s = os.fstat(fd)
+        need(stat.S_ISREG(s.st_mode) and [s.st_dev, s.st_ino] == identity,
+             'ORIGINAL_FOCUS_LOCK_CHANGED')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = p.lstat()
+        need([current.st_dev, current.st_ino] == identity and stat.S_ISREG(current.st_mode),
+             'ORIGINAL_FOCUS_LOCK_CHANGED')
+        yield
+    finally:
+        os.close(fd)
+
+
+def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
+                      focus_lock, focus_identity, observer):
+    """Close/freeze then write one native receipt; offline QA remains outside."""
+    validate_contract(contract)
+    need(session_contract(session) == contract, 'PREBOUND_SESSION_IDENTITY_REQUIRED')
+    need(session.worker['backend'] == 'word-applescript', 'MAC_WORD_SESSION_REQUIRED')
+    need(session.native_phase.__func__.__globals__.get('word_lock') is runtime.word_lock,
+         'EXACT_SERVICE_RUNTIME_REQUIRED')
+    need(session.result.get('native_closed') is False and not session.events,
+         'FRESH_SESSION_REQUIRED')
+    need(isinstance(task_id, str) and bool(task_id) and isinstance(ticket, str) and bool(ticket)
+         and isinstance(token, str) and bool(token), 'OWNED_LEASE_REQUIRED')
+    receipt_path = session.evidence / 'owned-native-receipt.json'
+    need(not os.path.lexists(receipt_path), 'ORIGINAL_RECEIPT_ALREADY_EXISTS')
+    session.prepare()
+    # Use the same imported word_runtime instance as ExportSession; its Word
+    # lock is reentrant. The caller already validated its original lock mapping.
+    with existing_focus_lock(focus_lock, focus_identity), runtime.word_lock('word-owned:' + session.run_id):
+        before = observer(str(session.owned))
+        validate_observation(before, str(session.owned))
+        native = session.native_phase()
+        need(native.get('native_closed') is True and native.get('cleanup') == 'PASS' and
+             native.get('input_sha256') == contract['input_sha256'] and
+             native.get('frozen_pdf') == contract['frozen_output'], 'OWNED_NATIVE_CLOSE_UNKNOWN')
+        after = observer(str(session.owned), expected_instance=before['word_instance'])
+        validate_observation(after, str(session.owned))
+        need(before == after, 'UNRELATED_WORD_OBSERVATION_CHANGED')
+        need(not os.path.lexists(runtime.word_pending_path()), 'WORD_PENDING_REQUIRES_RECONCILIATION')
+        output = pin(session.frozen_pdf)
+        need(output['sha256'] == native.get('frozen_pdf_sha256'), 'NATIVE_OUTPUT_CHANGED')
+        receipt = dict(schema='word-owned-native-v1', task_id=task_id,
+                       resource_lease=dict(id=ticket, token=token), contract_sha256=digest(contract),
+                       run_id=contract['run_id'], owned_document=contract['owned_document'],
+                       input_sha256=contract['input_sha256'], native_closed=True, pending=False,
+                       pgid=os.getpgrp(), output=output, before=before, after=after)
+        with receipt_path.open('x') as f:
+            json.dump(receipt, f, ensure_ascii=False, indent=2)
+            f.write('\n'); f.flush(); os.fsync(f.fileno())
+    # The registered launcher prints this value exactly; Broker.run persists it.
+    # This is not business acceptance and does not itself release any resource.
+    return {'native_receipt': pin(receipt_path)}

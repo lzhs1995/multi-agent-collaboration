@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -101,19 +101,29 @@ class Broker:
             with os_lock(path):
                 pass
 
-    def request(self, resource, task_id, workspace_uuid, surface_uuid):
+    def request(self, resource, task_id, workspace_uuid, surface_uuid, *, word_transaction=None):
         if not task_id.strip():
             raise ValueError("TASK_ID_REQUIRED")
         uuid.UUID(workspace_uuid)
         uuid.UUID(surface_uuid)
+        if word_transaction is not None:
+            from word_owned_release import validate_contract
+            if resource != 'word-zotero':
+                raise ValueError('WORD_TRANSACTION_RESOURCE_REQUIRED')
+            validate_contract(word_transaction)
         with self.transaction():
             if not self.db.execute("SELECT name FROM resources WHERE name=?", (resource,)).fetchone():
                 raise ValueError("RESOURCE_NOT_CONFIGURED")
             old = self.db.execute("SELECT * FROM tickets WHERE resource=? AND task_id=? AND workspace_uuid=? AND surface_uuid=? AND status IN ('WAITING','ACTIVE')", (resource, task_id, workspace_uuid, surface_uuid)).fetchone()
             if old:
+                if word_transaction is not None:
+                    raise ResourceBusy('EXISTING_TICKET_CANNOT_OPT_IN')
                 return dict(old)
             ticket = str(uuid.uuid4())
             self.db.execute("INSERT INTO tickets(id,task_id,workspace_uuid,surface_uuid,resource,status,requested) VALUES(?,?,?,?,?,'WAITING',?)", (ticket, task_id, workspace_uuid, surface_uuid, resource, time.time()))
+            if word_transaction is not None:
+                from word_owned_release import register
+                register(self.db, ticket, word_transaction)
             return self.get(ticket)
 
     def get(self, ticket):
@@ -162,10 +172,29 @@ class Broker:
         if not command or not isinstance(command, list):
             raise ValueError("ARGV_REQUIRED")
         with os_lock(self.lock_path(row["resource"])):
-            self.require(ticket, token)
+            row = self.require(ticket, token)
+            from word_owned_release import lookup
+            owned = lookup(self.db, ticket)
+            if owned and row['invocations'] != 0:
+                raise ResourceBusy('OWNED_TRANSACTION_ALREADY_INVOKED')
+            if owned and (kwargs.get('text') is not True or kwargs.get('stdout') != subprocess.PIPE or
+                          kwargs.get('stderr') != subprocess.PIPE or kwargs.get('shell')):
+                raise ValueError('OWNED_WORKER_CAPTURE_REQUIRED')
             self._external_free(row["resource"])
+            if owned:
+                # Consume before dispatch. A crash or failed spawn is UNKNOWN,
+                # never permission to submit the same native operation again.
+                with self.transaction():
+                    self.require(ticket, token)
+                    changed = self.db.execute("UPDATE tickets SET invocations=1 WHERE id=? AND invocations=0 AND pgid IS NULL",
+                                              (ticket,))
+                    if changed.rowcount != 1:
+                        raise ResourceBusy('OWNED_TRANSACTION_ALREADY_INVOKED')
             proc = subprocess.Popen(command, start_new_session=True, **kwargs)
-            self.db.execute("UPDATE tickets SET pgid=?,invocations=invocations+1 WHERE id=?", (proc.pid, ticket))
+            if owned:
+                self.db.execute("UPDATE tickets SET pgid=? WHERE id=?", (proc.pid, ticket))
+            else:
+                self.db.execute("UPDATE tickets SET pgid=?,invocations=invocations+1 WHERE id=?", (proc.pid, ticket))
             try:
                 stdout, stderr = proc.communicate()
             except BaseException:
@@ -174,8 +203,12 @@ class Broker:
             empty = not group_alive(proc.pid)
             if empty:
                 self.db.execute("UPDATE tickets SET pgid=NULL WHERE id=?", (ticket,))
-            return {"exit_code": proc.returncode, "stdout": stdout, "stderr": stderr,
-                    "process_group_empty": empty, "pgid": proc.pid}
+            result = {"exit_code": proc.returncode, "stdout": stdout, "stderr": stderr,
+                      "process_group_empty": empty, "pgid": proc.pid}
+            if owned:
+                from word_owned_release import record_result
+                record_result(self.db, ticket, result)
+            return result
 
     def release(self, ticket, token, proof, reconcile=False):
         with self.transaction():
@@ -185,7 +218,9 @@ class Broker:
             if proof.get("pending") is not False or proof.get("own_processes_empty") is not True or group_alive(row["pgid"]):
                 raise ResourceBusy("DRAIN_REQUIRED")
             requirements = json.loads(self.db.execute("SELECT release_requirements FROM resources WHERE name=?", (row["resource"],)).fetchone()[0])
-            if requirements:
+            from word_owned_release import lookup, verify_release
+            owned = lookup(self.db, ticket)
+            if requirements and not owned:
                 observed = proof.get("observed_receipt", {})
                 p = Path(observed.get("path", ""))
                 if not p.is_absolute() or not p.is_file() or hashlib.sha256(p.read_bytes()).hexdigest() != observed.get("sha256"):
@@ -211,11 +246,18 @@ class Broker:
                             or raw.get("status") not in {"COMPLETE", "FAILED"} or not raw.get("request_id")
                             or recorded_lease.get("id") != ticket or recorded_lease.get("token") != token):
                         raise ResourceBusy("NLM_REMOTE_TERMINAL_NOT_PROVEN")
-            with os_lock(self.lock_path(row["resource"])):
-                self._external_free(row["resource"])
+            with os_lock(self.lock_path(row["resource"])), ExitStack() as held:
+                if owned:
+                    mapping = self.db.execute('SELECT external_locks FROM resources WHERE name=?',
+                                              (row['resource'],)).fetchone()[0]
+                    for lock in sorted(set(json.loads(mapping))):
+                        held.enter_context(os_lock(lock))
+                else:
+                    self._external_free(row["resource"])
+                owned_checks = verify_release(row, owned, proof) if owned else {}
                 checked = {**proof, "external_locks_probed_and_released": True,
-                           "documents_verified": bool(requirements) and requirements.get("documents") == 0,
-                           "released_at": time.time(), "reconciled": reconcile}
+                           "documents_verified": not owned and bool(requirements) and requirements.get("documents") == 0,
+                           "released_at": time.time(), "reconciled": reconcile, **owned_checks}
                 self.db.execute("UPDATE tickets SET status='RELEASED', release_proof=? WHERE id=?", (json.dumps(checked), ticket))
             return {**self.get(ticket), "release_proof": checked}
 
@@ -237,16 +279,21 @@ def main():
     p.add_argument("--ttl", type=int, default=600)
     p.add_argument("--proof")
     p.add_argument("--reconcile", action="store_true")
+    p.add_argument("--word-transaction", help="Opt-in contract JSON for a new pure Word ticket only")
     args, argv = p.parse_known_args()
     if argv and args.command != "run":
         p.error("unexpected arguments: " + " ".join(argv))
+    if args.word_transaction and args.command != 'request':
+        p.error('--word-transaction is only valid with request')
     b = Broker(args.root)
     try:
         if args.command == "configure":
             b.configure(args.resource, args.external_lock)
             result = {"configured": args.resource}
         elif args.command == "request":
-            result = b.request(args.resource, args.task_id, args.workspace_uuid, args.surface_uuid)
+            result = b.request(args.resource, args.task_id, args.workspace_uuid, args.surface_uuid,
+                               word_transaction=json.loads(Path(args.word_transaction).read_text())
+                               if args.word_transaction else None)
         elif args.command == "grant":
             result = b.grant(args.ticket, args.ttl)
         elif args.command == "release":
