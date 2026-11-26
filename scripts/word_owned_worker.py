@@ -71,7 +71,7 @@ def existing_focus_lock(lock_path, identity):
 
 
 def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
-                      focus_lock, focus_identity, observer):
+                      focus_lock, focus_identity, observer, native_operation=None):
     """Close/freeze then write one native receipt; offline QA remains outside."""
     validate_contract(contract)
     need(session_contract(session) == contract, 'PREBOUND_SESSION_IDENTITY_REQUIRED')
@@ -90,7 +90,10 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
     with existing_focus_lock(focus_lock, focus_identity), runtime.word_lock('word-owned:' + session.run_id):
         before = observer(str(session.owned))
         validate_observation(before, str(session.owned))
-        native = session.native_phase()
+        # A pinned task-local synthetic operation may include opening, checking
+        # and closing its own sentinel around this same session.native_phase.
+        # It is executable source, never a command supplied by an input receipt.
+        native = session.native_phase() if native_operation is None else native_operation(session)
         need(native.get('native_closed') is True and native.get('cleanup') == 'PASS' and
              native.get('input_sha256') == contract['input_sha256'] and
              native.get('frozen_pdf') == contract['frozen_output'], 'OWNED_NATIVE_CLOSE_UNKNOWN')
