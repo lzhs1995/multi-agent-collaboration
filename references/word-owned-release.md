@@ -16,12 +16,33 @@ Zotero. Legacy requests and releases retain the original behavior.
 Contract schema `word-owned-transaction-v1` has exactly these keys:
 `schema`, `run_id` (UUID), `owned_document` (absolute DOCX path),
 `frozen_output` (absolute PDF path), `input_sha256` (64 lowercase hex digits).
-`word_owned_worker.plan_contract(source, output)` fixes the staging identity
-before requesting the new ticket, without creating an evidence directory. The
-Office constructor candidate accepts `run_id=contract['run_id']`; its session
-must match the prebound contract exactly. Do not generate a different session
-in the worker or bind a receipt after execution. The original constructor's
-default behavior is unchanged.
+For new prepared-export callers, use
+`word_owned_worker.prepare_bound_export(service, source, output)` **before**
+request/grant. It calls Office `prepare_pdf`, creates the actual private copy
+and output claim, and returns `schema`, the pinned `manifest`, and `contract`.
+Persist that return value with the new controller's inputs and request the
+returned contract. After normal grant/actor/capacity checks, call
+`run_prepared_export(service, prepared, task_id=..., ticket=..., token=...,
+contract=approved_contract, runtime=original_runtime, focus_lock=...,
+focus_identity=..., observer=...)`. This uses Office `export_prepared` and the
+same run_id, copy, claim, source/output paths, worker and code identity.
+
+The Office `native_executor(session)` extension wraps the existing native
+phase with the worker's observations and focus lock. Source/copy adoption
+hashing and the durable dispatch intent run before that wrapper acquires those
+locks. The worker's native operation still calls the original `native_phase`
+and shared Word lock. Unknown/failure retains the original intent and private
+evidence; it never prepares again, generates a new run, or overwrites a result.
+The caller receives the original native receipt only after service finalization
+also confirms unchanged input. This is native closure, with offline QA still
+outstanding; the controller retains responsibility for release.
+
+The older `plan_contract` and fresh-session `run_bound_session` entry remain
+available to their existing callers. `plan_contract` is a historical path-only
+plan requiring its separate run_id constructor candidate; it does not prepare
+a copy and is not the new pregrant entry. A prepared session cannot call
+`run_bound_session` directly before Office consumes its dispatch intent.
+Existing tickets and frozen launchers retain their original entry.
 
 The native receipt schema `word-owned-native-v1` binds `task_id`,
 `resource_lease` (`id`, `token`), `contract_sha256` (canonical JSON SHA256),

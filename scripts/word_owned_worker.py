@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import uuid
 
 from word_owned_release import digest, need, path, validate_contract, validate_observation
@@ -51,6 +52,60 @@ def plan_contract(source, output, *, run_id=None):
     return contract
 
 
+def prepare_bound_export(service, source, output, *, worker_id=None, worker_registry=None):
+    """Prepare a real private copy before requesting a new resource ticket.
+
+    Persist this return value unchanged in the new controller's input package;
+    request its contract and later pass it to run_prepared_export. This performs
+    no broker operation and never acquires Word/focus locks or starts Word.
+    """
+    prepared = service.prepare_pdf(source, output, worker_id=worker_id,
+                                   worker_registry=worker_registry)
+    need(prepared.get('code') == 'PREPARED' and prepared.get('native_calls') == 0,
+         'PRIVATE_PREPARATION_REQUIRED')
+    reference = prepared['manifest']
+    session = service.ExportSession.from_prepared(reference['path'],
+                manifest_sha256=reference['sha256'], worker_id=worker_id,
+                worker_registry=worker_registry)
+    need(session.worker['backend'] == 'word-applescript', 'MAC_WORD_SESSION_REQUIRED')
+    return dict(schema='word-owned-prepared-v1', manifest=reference,
+                contract=session_contract(session))
+
+
+def run_prepared_export(service, prepared, *, task_id, ticket, token, contract, runtime,
+                        focus_lock, focus_identity, observer, native_operation=None,
+                        runner=subprocess.run, worker_id=None, worker_registry=None):
+    """Adopt the pregrant copy after the original controller admits its ticket.
+
+    This function does not grant, rebind or release a lease. The passed contract
+    is the controller's original approved contract. All native work enters via
+    export_prepared's durable one-use dispatch; failures retain that attempt.
+    """
+    need(isinstance(prepared, dict) and set(prepared) == {'schema', 'manifest', 'contract'}
+         and prepared['schema'] == 'word-owned-prepared-v1', 'PREPARED_WORKER_INPUT_REQUIRED')
+    validate_contract(contract)
+    need(prepared['contract'] == contract, 'ORIGINAL_APPROVED_CONTRACT_REQUIRED')
+    reference = prepared['manifest']
+    need(pin(reference['path']) == reference, 'PREPARED_MANIFEST_PIN_CHANGED')
+    receipt = None
+
+    def native_executor(session):
+        nonlocal receipt
+        receipt = run_bound_session(session, task_id=task_id, ticket=ticket, token=token,
+                    contract=contract, runtime=runtime, focus_lock=focus_lock,
+                    focus_identity=focus_identity, observer=observer,
+                    native_operation=native_operation)
+        return dict(session.result)
+
+    result = service.export_prepared(reference['path'], manifest_sha256=reference['sha256'],
+                worker_id=worker_id, worker_registry=worker_registry, runner=runner,
+                native_only=True, native_executor=native_executor)
+    need(receipt is not None and result.get('code') == 'NATIVE_CLOSED_AWAITING_QA'
+         and result.get('native_closed') is True and result.get('cleanup') == 'PASS'
+         and result.get('input_unchanged') is True, 'PREPARED_NATIVE_RESULT_REQUIRED')
+    return receipt
+
+
 @contextmanager
 def existing_focus_lock(lock_path, identity):
     """Never create a substitute lock or follow a changed configured path."""
@@ -78,16 +133,25 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
     need(session.worker['backend'] == 'word-applescript', 'MAC_WORD_SESSION_REQUIRED')
     need(session.native_phase.__func__.__globals__.get('word_lock') is runtime.word_lock,
          'EXACT_SERVICE_RUNTIME_REQUIRED')
-    need(session.result.get('native_closed') is False and not session.events,
-         'FRESH_SESSION_REQUIRED')
+    prepared = getattr(session, '_prepared_manifest', None) is not None
+    need(session.result.get('native_closed') is False and
+         (prepared or not session.events), 'FRESH_SESSION_REQUIRED')
+    if prepared:
+        need(getattr(session, '_prepared_dispatch', None) is not None,
+             'PREPARED_EXPORT_ENTRY_REQUIRED')
     need(isinstance(task_id, str) and bool(task_id) and isinstance(ticket, str) and bool(ticket)
          and isinstance(token, str) and bool(token), 'OWNED_LEASE_REQUIRED')
     receipt_path = session.evidence / 'owned-native-receipt.json'
     need(not os.path.lexists(receipt_path), 'ORIGINAL_RECEIPT_ALREADY_EXISTS')
-    session.prepare()
+    if not prepared:
+        session.prepare()
     # Use the same imported word_runtime instance as ExportSession; its Word
     # lock is reentrant. The caller already validated its original lock mapping.
     with existing_focus_lock(focus_lock, focus_identity), runtime.word_lock('word-owned:' + session.run_id):
+        if prepared:
+            # Check the bound copy before even the first observer Apple Event,
+            # then let native_phase check again at its original native boundary.
+            session._prepared_before_native()
         before = observer(str(session.owned))
         validate_observation(before, str(session.owned))
         # A pinned task-local synthetic operation may include opening, checking
