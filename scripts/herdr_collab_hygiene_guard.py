@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""PreToolUse guidance for direct Herdr terminal commands. No state is written."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+
+POLL = "Use herdr agent wait on the registered target, or wait for its completion message."
+UNREGISTERED = "Herdr has not recognized the target. The pane read may proceed."
+FALLBACK = "Registered target: prefer the draft check and herdr agent prompt. Protected terminal fallback may proceed."
+UNKNOWN = "Herdr roster unavailable or target ambiguous. Continuing with the sender's existing draft checks."
+NAME = "Name the destination first. Run herdr-roster audit in its session and use the suggested herdr-roster quick-set command."
+
+
+def shell_commands(payload):
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
+        return []
+    tool = payload.get("tool_name", "")
+    args = payload.get("tool_input")
+    if tool == "functions.exec":
+        source = args.get("code", args.get("source")) if isinstance(args, dict) else args
+        if not isinstance(source, str) or "herdr" not in source or "exec_command" not in source:
+            return []
+        from cmux_submission_inputs import _js_commands
+        _, commands = _js_commands(source)
+        return [command for command in commands if isinstance(command, str)]
+    if not isinstance(tool, str) or tool.split(".")[-1] not in {"Bash", "exec_command", "shell_command", "shell"}:
+        return []
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return []
+    if not isinstance(args, dict):
+        return []
+    command = args.get("cmd", args.get("command", ""))
+    if isinstance(command, list) and all(isinstance(item, str) for item in command):
+        if len(command) == 3 and os.path.basename(command[0]) in {"bash", "zsh", "sh"} and command[1] in {"-c", "-lc"}:
+            return [command[2]]
+        return [shlex.join(command)]
+    return [command] if isinstance(command, str) else []
+
+
+def operations(command):
+    """Find literal CLI invocations, without running shell expansions or parsing message bodies."""
+    if "herdr" not in command or "<<" in command:
+        return []
+    from cmux_agent_panel_guard import _shell_launch_segments
+
+    calls = []
+    slept = False
+    for segment in _shell_launch_segments(command):
+        args = shlex.split(segment)
+        while args and args[0] in {"command", "then", "do", "if", "while"}:
+            args.pop(0)
+        if not args:
+            continue
+        binary = os.path.basename(args.pop(0))
+        if binary == "sleep":
+            slept = True
+        if binary != "herdr":
+            continue
+        session = None
+        if args[:1] == ["--session"] and len(args) >= 2:
+            session = args[1]
+            args = args[2:]
+        elif args and args[0].startswith("--session="):
+            session = args.pop(0).partition("=")[2]
+        if session is not None and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", session):
+            continue
+        if len(args) < 3:
+            continue
+        group, verb, target = args[:3]
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_:-]*", target):
+            continue
+        if slept and group in {"agent", "pane"} and verb == "read":
+            calls.append((session, target, "read"))
+        if len(args) > 3 and (group, verb) in {("agent", "prompt"), ("pane", "send-text")}:
+            if args[3].lstrip().startswith("[TASK:"):
+                calls.append((session, target, "task"))
+            if verb == "send-text":
+                calls.append((session, target, "send-text"))
+    return calls
+
+
+def roster_rows(session, group, deadline):
+    from herdr_roster import resolve_herdr_bin
+
+    argv = [resolve_herdr_bin()]
+    if session is not None:
+        argv.extend(("--session", session))
+    argv.extend((group, "list"))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    raw = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         check=True, timeout=remaining, stdin=subprocess.DEVNULL)
+    rows = json.loads(raw.stdout)["result"][group + "s"]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("unexpected roster response")
+    return rows
+
+
+def evaluate(payload, query=roster_rows):
+    """Return an action and operator message. Missing live evidence only issues a warning."""
+    deadline = time.monotonic() + 0.5
+    try:
+        calls = [call for command in shell_commands(payload) for call in operations(command)]
+    except (ValueError, RecursionError):
+        return "allow", ""
+    cache = {}
+    warnings = []
+
+    def rows(session, group):
+        key = session, group
+        if key not in cache:
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            cache[key] = query(session, group, deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+        return cache[key]
+
+    for session, target, op in calls:
+        try:
+            agents = [a for a in rows(session, "agent")
+                      if target in (a.get("pane_id"), a.get("name"), a.get("terminal_id"))]
+            if len(agents) > 1:
+                raise ValueError("ambiguous target")
+            if op == "read":
+                if agents:
+                    return "deny", POLL
+                warnings.append(UNREGISTERED)
+            elif op == "send-text":
+                if agents:
+                    warnings.append(FALLBACK)
+            else:
+                pane_id = agents[0]["pane_id"] if agents else target
+                pane = next(p for p in rows(session, "pane") if p["pane_id"] == pane_id)
+                workspace = next(w for w in rows(session, "workspace")
+                                 if w["workspace_id"] == pane["workspace_id"])
+                label = (workspace.get("label") or "").strip().lower()
+                if not (pane.get("label") or "").strip() or label in {"", "cnm"}:
+                    return "deny", NAME
+        except (KeyError, ValueError, TypeError, AttributeError, StopIteration, OSError, subprocess.SubprocessError):
+            warnings.append(UNKNOWN)
+    if warnings:
+        return "warn", " ".join(dict.fromkeys(warnings))
+    return "allow", ""
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except (ValueError, RecursionError):
+        return 0
+    action, reason = evaluate(payload)
+    if action == "deny":
+        if payload["tool_name"] == "Bash":
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                              "permissionDecision": "deny", "permissionDecisionReason": reason}}))
+            return 0
+        print(reason, file=sys.stderr)
+        return 2
+    if action == "warn":
+        print(reason, file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

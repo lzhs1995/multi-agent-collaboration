@@ -5,6 +5,19 @@ description: Coordinate existing context-bearing agents in Herdr using bounded t
 
 # Herdr collaboration
 
+When you start involving peers or receive a peer's `[TASK:...]`, run
+`herdr-roster audit` in your Herdr session. Exit 4 lists missing names and
+suggests the corresponding `herdr-roster quick-set` command. Check the actual
+roles and duties, preview it with `--dry-run`, then apply it in the owning
+session. A running CLI missing from Herdr's agent list needs process detection
+before it can receive a short code.
+
+Before sending, use `herdr-compose-check --session "$session" --pane "$pane"`
+with the session and pane verified in the roster. On exit 0, send once with
+`herdr --session "$session" agent prompt "$code" "$message"`. Preserve the
+input on exit 2 (draft) or 3 (unknown). A finite `herdr agent wait` can
+observe a registered peer; verify the assigned result in its original record.
+
 For a new collaborative task, read the shared
 [contract](../../references/collaboration-contract-core.md),
 [modes & five scenarios](../../references/collaboration-modes.md),

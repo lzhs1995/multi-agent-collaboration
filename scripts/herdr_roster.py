@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 from typing import Any
 
@@ -26,6 +27,7 @@ SHELL_NAMES = frozenset({"zsh", "-zsh", "bash", "-bash", "sh", "fish", "login"})
 KNOWN_AGENT_BINS = {
     "codex": "codex",
     "codex-aarch64-apple-darwin": "codex",
+    "codex-x86_64-apple-darwin": "codex",
     "ccc-codex-host": "codex",
     "codex-toolchain-launch": "codex",
     "claude": "claude",
@@ -40,6 +42,7 @@ PROFILE_JSON_RE = re.compile(r"/profiles/([A-Za-z0-9._-]+)\.json$")
 PROMPT_LINE_RE = re.compile(r"^\s*(?:❯|›)\s*(.*)$")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;:]*m")
 COMPOSE_BORDER_RE = re.compile(r"^─{4,}$")
+CLAUDE_ULTRACODE_BORDER = re.compile(r"─{8,} ultracode ─")
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
 
 
@@ -70,11 +73,15 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     if match.group(1).strip():
         # Placeholder hints cannot be distinguished reliably from typed text.
         return result("draft", "NONEMPTY_PROMPT")
-    borders = [i for i, line in enumerate(lines) if COMPOSE_BORDER_RE.fullmatch(line.rstrip())]
+    borders = [i for i, line in enumerate(lines)
+               if COMPOSE_BORDER_RE.fullmatch(line.rstrip())
+               or CLAUDE_ULTRACODE_BORDER.fullmatch(line.rstrip())]
     if len(borders) != 2:
         return result("unknown", "COMPOSER_BOUNDS_MISSING_OR_AMBIGUOUS")
     first, last = borders
-    if not first < index < last or lines[first].rstrip() != lines[last].rstrip():
+    upper, lower = lines[first].rstrip(), lines[last].rstrip()
+    if (not first < index < last or not COMPOSE_BORDER_RE.fullmatch(lower)
+            or len(upper) != len(lower)):
         return result("unknown", "COMPOSER_BOUNDS_MISSING")
     contents = [line.strip() for i, line in enumerate(lines[first + 1:last], first + 1)
                 if i != index]
@@ -268,16 +275,17 @@ def infer_process_kind(process_info: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(proc, dict):
             continue
         argv = [str(tok) for tok in (proc.get("argv") or []) if isinstance(tok, str)]
-        candidates = [
-            os.path.basename(str(proc.get("argv0") or "")),
-            os.path.basename(str(proc.get("name") or "")),
-            *[os.path.basename(tok) for tok in argv[:6]],
-        ]
+        candidates = [os.path.basename(str(proc.get("name") or "")),
+                      os.path.basename(str(proc.get("argv0") or (argv[0] if argv else "")))]
+        interpreter = any(re.fullmatch(r"python(?:[0-9.]+)?|node|bash|zsh|sh", name)
+                          for name in candidates)
+        if interpreter and len(argv) > 1 and not argv[1].startswith("-"):
+            candidates.append(os.path.basename(argv[1]))
         for idx, tok in enumerate(argv):
             m = PROFILE_JSON_RE.search(tok)
             if m and launcher_hint is None:
                 launcher_hint = m.group(1)
-            if os.path.basename(tok) == "mg" and idx + 2 < len(argv):
+            if os.path.basename(tok) == "mg" and idx + 2 < len(argv) and (idx == 0 or (idx == 1 and interpreter)):
                 sub_cmd = argv[idx + 1]
                 station = argv[idx + 2]
                 if sub_cmd == "cc" and inferred is None:
@@ -294,10 +302,6 @@ def infer_process_kind(process_info: dict[str, Any] | None) -> dict[str, Any]:
             lower = cand.lower()
             if lower in KNOWN_AGENT_BINS and inferred is None:
                 inferred = KNOWN_AGENT_BINS[lower]
-            elif "codex" in lower and inferred is None:
-                inferred = "codex"
-            elif "claude" in lower and "clauder" not in lower and inferred is None:
-                inferred = "claude"
 
     non_shells = [n for n in names if n not in SHELL_NAMES]
     is_shell_only = bool(names) and not non_shells and inferred is None
@@ -433,6 +437,13 @@ def collect_session_snapshot(
 def render_markdown_map(snapshots: list[dict[str, Any]]) -> str:
     lines = ["# Herdr Multi-Agent Explicit Topology Map", ""]
     for snap in snapshots:
+        audit = audit_snapshot(snap)
+        if audit["issues"]:
+            lines.append(f"> **ROSTER_UNINITIALIZED** · {snap['session']} · "
+                         f"{len(audit['issues'])} naming or recognition issues.")
+            for command in audit["quick_set_templates"]:
+                lines.append(f"> `{command}`")
+            lines.append("")
         ws_desc = ", ".join(f"{w['workspace_id']}={w.get('label') or '-'}" for w in snap.get("workspaces") or [])
         ws_part = f" · space `{ws_desc}`" if ws_desc else ""
         lines.append(
@@ -451,6 +462,113 @@ def render_markdown_map(snapshots: list[dict[str, Any]]) -> str:
             )
         lines.append("")
     return "\n".join(lines)
+
+
+def audit_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
+    """Check labels against the same geometry used by apply."""
+    issues = []
+    commands = []
+    prefix = ["herdr-roster", "quick-set", "--session", snap["session"], "--dry-run"]
+
+    def report(code, target, *options):
+        issues.append({"code": code, "target": target})
+        if options:
+            commands.append(shlex.join([*prefix, *options]))
+
+    workspaces = {w["workspace_id"]: w for w in snap["workspaces"]}
+    for wid in sorted(workspaces.keys() | {p["workspace_id"] for p in snap["panes"]}):
+        if wid not in workspaces:
+            report("WORKSPACE_METADATA_UNAVAILABLE", wid)
+        elif (workspaces[wid].get("label") or "").strip().lower() in {"", "cnm"}:
+            report("WORKSPACE_LABEL_MISSING", wid, "--workspace-id", wid, "--workspace", "Project")
+
+    active = [p for p in snap["panes"] if p["effective_kind"] != "shell"]
+    active_tabs = {p["tab_id"] for p in active}
+    for tab in snap["tabs"]:
+        label = (tab.get("label") or "").strip()
+        if tab["tab_id"] in active_tabs and (not label or label.isdecimal()):
+            report("TAB_LABEL_MISSING", tab["tab_id"], "--tab",
+                   f"{tab['tab_id']}=T{tab['tab_index']}-Team")
+
+    for pane in active:
+        pid = pane["pane_id"]
+        short_id = short_pane_id(pid)
+        tab = pane["tab_index"]
+        prefix_label = f"[T{tab}·{pane['spatial']}|{short_id}] "
+        label = pane.get("pane_label") or ""
+        if pane["spatial"] == "?":
+            report("PANE_LAYOUT_UNAVAILABLE", pid)
+        elif not (label.startswith(prefix_label) and label[len(prefix_label):].strip()):
+            report("PANE_LABEL_MISSING_OR_STALE", pid, "--pane", f"{pid}:ROLE-CLI:Duty")
+        if pane["recognized_by_herdr_agent_list"]:
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", pane.get("agent_name") or ""):
+                report("AGENT_NAME_MISSING_OR_INVALID", pid, "--agent",
+                       f"{pid}=t{tab}-agent-{short_id.lower()}")
+        elif pane["native_session_id"] or pane["detected_agent"] or pane["effective_kind"] in KNOWN_AGENT_BINS.values():
+            report("AGENT_UNRECOGNIZED_BY_HERDR", pid)
+
+    return {"session": snap["session"], "status": "ROSTER_UNINITIALIZED" if issues else "OK",
+            "issues": issues, "quick_set_templates": commands, "input_sent": False}
+
+
+def quick_set_manifest(snap, caller, args):
+    socket = snap["socket"]
+    panes = {p["pane_id"]: p for p in snap["panes"]}
+    if (not caller["inside_herdr"] or not socket or not caller["socket_path"]
+            or os.path.realpath(socket) != os.path.realpath(caller["socket_path"])
+            or caller["pane_id"] not in panes):
+        raise RosterError("OTHER_SESSION", "Run quick-set from the target Herdr session.")
+    entry = {"session": snap["session"], "expect_socket": socket, "verify_live_panes": True,
+             "tabs": [], "panes": []}
+    if args.workspace_id and not args.workspace:
+        raise RosterError("WORKSPACE_LABEL_MISSING", "--workspace-id requires --workspace LABEL.")
+    if args.workspace is not None:
+        label = sanitize_label(args.workspace, 20)
+        if label.lower() == "cnm":
+            raise RosterError("DEFAULT_WORKSPACE_LABEL", "Choose a project label for this workspace.")
+        entry["workspace_id"] = args.workspace_id or panes[caller["pane_id"]]["workspace_id"]
+        entry["workspace_label"] = label
+
+    tabs = set()
+    for item in args.tab:
+        tid, sep, label = item.partition("=")
+        if not sep or not label.strip() or label.strip().isdecimal() or tid in tabs:
+            raise RosterError("INVALID_TAB_SPEC", "Supply one TAB_ID=LABEL per target tab.", value=item)
+        entry["tabs"].append({"tab_id": tid, "label": label})
+        tabs.add(tid)
+
+    specs = {}
+    for item in args.pane:
+        match = re.fullmatch(r"([^:]+:[^:]+):([^:]+):([^:]+)(?::([^:]+))?", item)
+        if not match:
+            raise RosterError("INVALID_PANE_SPEC", "Expected PANE_ID:ROLE:DUTY[:CODE].", value=item)
+        pid, role, duty, code = match.groups()
+        if pid in specs or not role.strip() or not duty.strip():
+            raise RosterError("INVALID_PANE_SPEC", "Supply one non-empty role and duty per pane.", pane_id=pid)
+        specs[pid] = {"pane_id": pid, "role_tag": role, "duty": duty}
+        if code:
+            specs[pid]["agent_name"] = sanitize_agent_code(code)
+
+    for item in args.agent:
+        pid, sep, code = item.partition("=")
+        spec = specs.setdefault(pid, {"pane_id": pid})
+        if not sep or "agent_name" in spec:
+            raise RosterError("INVALID_AGENT_SPEC", "Supply one PANE_ID=CODE per named agent.", value=item)
+        spec["agent_name"] = sanitize_agent_code(code)
+
+    for pid, spec in specs.items():
+        pane = panes.get(pid)
+        if not pane or not pane["terminal_id"]:
+            raise RosterError("PANE_IDENTITY_UNAVAILABLE", "No verified terminal for this pane.", pane_id=pid)
+        if "role_tag" in spec and pane["spatial"] == "?":
+            raise RosterError("PANE_LAYOUT_UNAVAILABLE", "Refresh the layout before naming this pane.", pane_id=pid)
+        if "agent_name" in spec and not pane["recognized_by_herdr_agent_list"]:
+            raise RosterError("AGENT_UNRECOGNIZED_BY_HERDR", "The Herdr server must recognize this agent before naming it.", pane_id=pid)
+        spec.update(expect_terminal_id=pane["terminal_id"], expect_native_session_id=pane["native_session_id"])
+        entry["panes"].append(spec)
+    if not (args.workspace or args.tab or specs):
+        raise RosterError("EMPTY_QUICK_SET", "Supply a workspace, tab, pane or agent label.")
+    return {"schema": "herdr-roster-manifest-v1", "sessions": [entry]}
 
 
 def apply_roster_manifest(
@@ -491,12 +609,18 @@ def apply_roster_manifest(
         workspaces_by_id = {w["workspace_id"]: w for w in snap.get("workspaces") or []}
         tabs_by_id = {t["tab_id"]: t for t in snap["tabs"]}
         panes_by_id = {p["pane_id"]: p for p in snap["panes"]}
+        code_owners = {p["agent_name"]: p["pane_id"] for p in snap["panes"] if p.get("agent_name")}
         cmds: list[list[str]] = []
 
         ws_label = entry.get("workspace_label")
         if ws_label:
             clean_ws = sanitize_label(ws_label, max_chars=20)
             target_ws_ids = sorted({p["workspace_id"] for p in snap["panes"] if p.get("workspace_id")})
+            if "workspace_id" in entry:
+                wid = entry["workspace_id"]
+                if wid not in workspaces_by_id:
+                    raise RosterError("WORKSPACE_NOT_FOUND", f"Workspace {wid} missing in session {session}.")
+                target_ws_ids = [wid]
             for wid in target_ws_ids:
                 if (workspaces_by_id.get(wid) or {}).get("label") != clean_ws:
                     cmds.append([binary, "--session", session, "workspace", "rename", wid, clean_ws])
@@ -521,17 +645,18 @@ def apply_roster_manifest(
                     expected=p_spec["expect_terminal_id"],
                     actual=live_p["terminal_id"],
                 )
-            if p_spec.get("expect_native_session_id") and live_p["native_session_id"] != p_spec["expect_native_session_id"]:
+            expected_sid = p_spec.get("expect_native_session_id")
+            if (expected_sid or entry.get("verify_live_panes")) and live_p["native_session_id"] != expected_sid:
                 raise RosterError(
                     "NATIVE_SESSION_MISMATCH",
                     f"Native session changed on {session} {pid}; refusing to rename.",
-                    expected=p_spec["expect_native_session_id"],
+                    expected=expected_sid,
                     actual=live_p["native_session_id"],
                 )
 
             if "label" in p_spec and p_spec["label"]:
                 new_plabel = sanitize_label(p_spec["label"], max_chars=36)
-            else:
+            elif "role_tag" in p_spec:
                 new_plabel = format_pane_label(
                     tab_index=live_p["tab_index"],
                     spatial_code=live_p["spatial"],
@@ -540,10 +665,19 @@ def apply_roster_manifest(
                     duty=p_spec.get("duty", ""),
                     max_chars=36,
                 )
+            elif p_spec.get("agent_name"):
+                new_plabel = live_p.get("pane_label")
+            else:
+                raise RosterError("EMPTY_PANE_SPEC", f"No label, role or agent name supplied for {pid}.")
             if live_p.get("pane_label") != new_plabel:
                 cmds.append([binary, "--session", session, "pane", "rename", pid, new_plabel])
 
             agent_code = p_spec.get("agent_name")
+            if entry.get("verify_live_panes") and agent_code:
+                if not live_p["recognized_by_herdr_agent_list"]:
+                    raise RosterError("AGENT_UNRECOGNIZED_BY_HERDR", f"Agent registration changed on {pid}.")
+                if code_owners.setdefault(agent_code, pid) != pid:
+                    raise RosterError("AGENT_NAME_IN_USE", f"Agent short name already assigned: {agent_code}.")
             if agent_code and live_p["recognized_by_herdr_agent_list"]:
                 clean_code = sanitize_agent_code(agent_code)
                 if live_p.get("agent_name") != clean_code:
@@ -622,6 +756,18 @@ def main(argv: list[str] | None = None) -> int:
     p_draft.add_argument("--session", required=True, help="Exact Herdr session; no implicit default")
     p_draft.add_argument("--pane", required=True, help="Exact pane_id such as w1:pC")
 
+    p_audit = sub.add_parser("audit", help="Check workspace, tab, spatial pane and agent labels")
+    p_audit.add_argument("--session", help="Herdr session (defaults to the caller session)")
+
+    p_quick = sub.add_parser("quick-set", help="Set selected labels in the caller's Herdr session")
+    p_quick.add_argument("--session", help="Herdr session (defaults to the caller session)")
+    p_quick.add_argument("--workspace", metavar="LABEL", help="Label for the caller's workspace")
+    p_quick.add_argument("--workspace-id", help="Select a workspace in this session for --workspace")
+    p_quick.add_argument("--tab", action="append", default=[], metavar="TAB_ID=LABEL")
+    p_quick.add_argument("--pane", action="append", default=[], metavar="PANE_ID:ROLE:DUTY[:CODE]")
+    p_quick.add_argument("--agent", action="append", default=[], metavar="PANE_ID=CODE")
+    p_quick.add_argument("--dry-run", action="store_true")
+
     p_apply = sub.add_parser("apply", help="Apply validated UI-only workspace/tab/pane/agent labels from a manifest")
     p_apply.add_argument("--manifest", required=True, type=Path)
     p_apply.add_argument("--dry-run", action="store_true")
@@ -636,6 +782,17 @@ def main(argv: list[str] | None = None) -> int:
             report = check_pane_compose_draft(resolve_herdr_bin(), args.session, args.pane)
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return compose_check_exit_code(report)
+        if args.command in {"audit", "quick-set"}:
+            session = args.session or os.environ.get("HERDR_SESSION") or "default"
+            snap = collect_session_snapshot(session)
+            if args.command == "audit":
+                report = audit_snapshot(snap)
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+                return 4 if report["issues"] else 0
+            manifest = quick_set_manifest(snap, detect_herdr_caller_env(), args)
+            result = apply_roster_manifest(manifest, dry_run=args.dry_run)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
         if args.command in ("map", "snapshot"):
             if args.all:
                 names = discover_live_sessions()
@@ -653,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
         result = apply_roster_manifest(manifest, dry_run=args.dry_run)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (RosterError, OSError, ValueError) as exc:
+    except (RosterError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         code = exc.code if isinstance(exc, RosterError) else type(exc).__name__
         details = exc.details if isinstance(exc, RosterError) else {}
         print(
