@@ -1,3 +1,25 @@
+## v0.5.0+ Selective Maintenance Port (PR #109; transport VERSION retained at 0.4.79)
+
+- Keep repository `VERSION` at `0.4.79` on the `v0.5.0` unified Herdr × cmux line
+  while recording the byte-identical ordinary-message driver across historical
+  `0.4.80..0.4.84` controllers (`SUPPORTED_DRIVERS`) and keeping unreviewed
+  future versions refused before input.
+- Separate Word-generated `w:noProof` differences on declared running-story
+  `PAGE` caches from protected effective run/layout formatting (`0.4.84`); keep
+  synthetic AX and inventory pre-input controller fixtures distinct from the
+  pinned `.82` disk-failure driver.
+- Check actual output-volume free bytes under the queue transaction before
+  granting a new owned Word lease and before consuming its invocation/nonce, and
+  validate applied native `.82` pre-input disk failures through one bounded
+  read-only preview of their complete original controller (`0.4.83`).
+- Port approved owned Word native successor disposition validation, direct-CUA
+  roundtrip pre-export probe verification, and `.77` owned native-close CUA
+  closeout (`0.4.82`), while retaining `main`'s broader Herdr+cmux
+  `official_codex`, Darwin `libproc` descriptor, and sealed signature-scope
+  implementations.
+- Port the opt-in prospective `MODEL_CONTEXT_CAUSALLY_CONSUMED` observer
+  (`0.4.80`) and pre-fence tool-call prefix matching for late results (`0.4.81`).
+
 ## 0.4.79
 
 - Recognize the exact measured `ultracode` upper input rule for authenticated

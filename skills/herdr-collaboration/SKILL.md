@@ -1,23 +1,45 @@
 ---
 name: herdr-collaboration
-description: Coordinate existing context-bearing agents in Herdr using bounded tasks, versioned evidence and explicit acceptance. Use when the user requests Herdr collaboration and HERDR_ENV=1; retain registered legacy task controllers.
+description: Coordinate existing context-bearing agents in Herdr using bounded tasks, versioned evidence and explicit acceptance. Use for requested Herdr collaboration in the inherited service or an explicitly designated existing local service; retain registered legacy task controllers.
 ---
 
 # Herdr collaboration
 
 For a new collaborative task, read the shared
-[contract](../../references/collaboration-contract-core.md) and
+[contract](../../references/collaboration-contract-core.md),
+[modes & five scenarios](../../references/collaboration-modes.md),
+[Herdr fast-path](../../references/herdr-fast-path.md), and
 [profile rules](../../references/collaboration-profiles.md). An existing registered
 task retains its controller and original attempts; moving inside Herdr does not
 migrate it.
 
-1. Verify `HERDR_ENV=1`, read `herdr --skill` and check `herdr status`. The installed
-   CLI is the command authority. Do not copy an online or newer command syntax.
-2. Discover original participants through `herdr agent list`. Pin the server
-   endpoint, pane ID, terminal ID and `agent_session.value` with `kind=id` in the
-   task evidence. Names, focus and outer cmux surfaces do not establish identity.
+This is the inward skill for an existing team. For a chapter team inside a cmux
+workspace, read [nested research coordination](../../references/nested-research-coordination.md):
+the chapter supervisor delegates bounded work, consumes executor results and
+reports chapter deltas to the senior supervisor through the
+[outward skill](../cmux-collaboration/SKILL.md). It defines the four modes and the
+five shared rules, including task-scoped 60-second progress visibility and a
+three-round ceiling for ordinary revision. Do not duplicate that contract here.
+
+1. For the inherited service, verify `HERDR_ENV=1` (or `python3 -B ../../scripts/herdr_roster.py caller-env` when a legacy Magpie launch passed `HERDR_ENV=0` while preserving `HERDR_PANE_ID` and a live `HERDR_SOCKET_PATH`). An outer caller may instead
+   inspect an explicitly user-designated existing local service with a fixed
+   `--session <name>` selector; never fabricate inherited environment or use a
+   focused service by default. Read `herdr --skill` and check `herdr status` with
+   that same selector when selected. The installed CLI is the command authority.
+   Do not copy an online or newer command syntax.
+2. Discover original participants through `herdr pane list` and `herdr agent list`.
+   Pin the server endpoint, pane ID, terminal ID and `agent_session.value` with
+   `kind=id` in the task evidence. If `agent list` omits a wrapped binary (such
+   as `codex-aarch64-apple-darwin`) or reports `unknown`, cross-check
+   `herdr pane process-info` and `pane read` before assuming the agent exited.
+   Assign human-readable spatial labels (`[T<idx>·<pos>|<pID>] <ROLE>-<CLI> · <duty>`)
+   and ASCII agent short codes via [`scripts/herdr_roster.py`](../../scripts/herdr_roster.py)
+   following [explicit naming](../../references/herdr-explicit-naming.md); display
+   names, focus and outer cmux surfaces never replace native session identity.
 3. Before a message, recheck that identity and actual input state. Use the
-   official `agent prompt` route; no second sender framework. Preserve real
+   official `agent prompt` route; no second sender framework. Never send `Tab`
+   to a Codex target to submit or repair delivery (`Tab` queues until turn end;
+   submit once via the documented Enter route). Preserve real
    drafts and dialogs. Existing user authorization applies to known approval
    questions; unknown questions remain pending. Never reset a peer to fix delivery.
 4. Send a concrete question directly. For an explicitly required formal artifact,
@@ -32,6 +54,12 @@ migrate it.
    read its response or output before integrating it. The supervisor records
    the actual scoped decision, outstanding items and next dependency. No ACK loop.
 
+7. Follow the shared contract's executor-initiated requests within an active,
+   assigned overall task: ask once for a bounded next item or a specific decision,
+   combine with a relevant delivery notice, and respect its pending/closed states.
+   No periodic ACK loop does not mean waiting silently; overall completion does
+   not create a new assignment.
+
 Keep the actual native representation: a queue enqueue, rendered mid-turn
 attachment and independent user turn are different records. If a client renders
 a prompt as a queued-command system reminder, record that evidence separately;
@@ -39,12 +67,21 @@ do not label it a legacy native-user receipt or replay the prompt to manufacture
 one. A discovered file plus a substantive reply can establish body reading and
 result availability without proving the original notification was received.
 
-`scripts/collaboration_profile.py check-herdr --target <absolute-json>` from the
+For inner Claude callers, read the [observed caller boundary](../../references/herdr-caller-boundary.md).
+Receiver pinning and a completed main-session tool result do not authenticate a
+future sender. Preserve unknown branch identity; PID, session ID and inherited
+environment alone are insufficient.
+
+`python3 -B scripts/collaboration_profile.py check-herdr --target <absolute-json>` from the
 complete MAC source performs a read-only check. Target fields are `endpoint`
 (`transport=herdr`, absolute `socket`), `pane_id`, `terminal_id`, and
 `native_session_id`. It sends nothing and does not make check-and-send atomic.
-The helper currently checks the inherited local server only; use the official
-explicit server selector for other servers and preserve endpoint identity.
+Add `--session <name>` for a designated existing local service, including an
+authorized caller outside Herdr. The helper checks actual status socket/session
+and compatibility before the agent list; every command keeps the selector.
+Without a selector, inherited `HERDR_ENV` and socket remain required. This helper
+does not implement remote `--machine` forwarding. For that separate capability,
+use the official supported selector and preserve machine plus endpoint identity.
 
 Cross-workspace on one server can stay in Herdr. Across servers preserve the
 explicit endpoint/selector, not just a pane name. For independent terminals use
@@ -52,6 +89,10 @@ the [cmux profile](../../references/cmux-collaboration-profile.md). Never type a
 peer message into the outer cmux terminal hosting Herdr.
 
 In scientific work, read the domain skill as well. Assign chapter ownership,
+validate structured chapter handoffs offline with [`scripts/chapter_delta_validator.py`](../../scripts/chapter_delta_validator.py),
 share milestone deltas through chapter supervisors, and serialize global
-Word/Zotero writes. JEV is optional future ranking assistance; it does not verify
-identity, source truth, locks or completion.
+Word/Zotero writes. Do not wire external probabilistic APIs (such as JEV) into
+identity, source truth, locks or completion checks.
+
+For inward task allocation, reuse and normal closure of finished owned panes, read
+[team capacity and panel lifecycle](../../references/team-capacity-and-panel-lifecycle.md).
