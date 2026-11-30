@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import time
 import uuid
 
 from word_owned_release import digest, need, path, validate_contract, validate_observation
@@ -125,6 +126,19 @@ def existing_focus_lock(lock_path, identity):
         os.close(fd)
 
 
+@contextmanager
+def timed_context(context, boundaries, name):
+    """Observe a context boundary in memory, not its underlying lock syscall."""
+    marks = boundaries[name] = {'enter_before_ns': time.monotonic_ns()}
+    with context:
+        marks['entered_ns'] = time.monotonic_ns()
+        try:
+            yield
+        finally:
+            marks['exit_before_ns'] = time.monotonic_ns()
+    marks['exited_ns'] = time.monotonic_ns()
+
+
 def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
                       focus_lock, focus_identity, observer, native_operation=None):
     """Close/freeze then write one native receipt; offline QA remains outside."""
@@ -145,9 +159,11 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
     need(not os.path.lexists(receipt_path), 'ORIGINAL_RECEIPT_ALREADY_EXISTS')
     if not prepared:
         session.prepare()
+    boundaries = {}
     # Use the same imported word_runtime instance as ExportSession; its Word
     # lock is reentrant. The caller already validated its original lock mapping.
-    with existing_focus_lock(focus_lock, focus_identity), runtime.word_lock('word-owned:' + session.run_id):
+    with timed_context(existing_focus_lock(focus_lock, focus_identity), boundaries, 'focus'), \
+            timed_context(runtime.word_lock('word-owned:' + session.run_id), boundaries, 'word'):
         if prepared:
             # Check the bound copy before even the first observer Apple Event,
             # then let native_phase check again at its original native boundary.
@@ -157,7 +173,9 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
         # A pinned task-local synthetic operation may include opening, checking
         # and closing its own sentinel around this same session.native_phase.
         # It is executable source, never a command supplied by an input receipt.
+        native_started_ns = time.monotonic_ns()
         native = session.native_phase() if native_operation is None else native_operation(session)
+        native_returned_ns = time.monotonic_ns()
         need(native.get('native_closed') is True and native.get('cleanup') == 'PASS' and
              native.get('input_sha256') == contract['input_sha256'] and
              native.get('frozen_pdf') == contract['frozen_output'], 'OWNED_NATIVE_CLOSE_UNKNOWN')
@@ -175,6 +193,21 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
         with receipt_path.open('x') as f:
             json.dump(receipt, f, ensure_ascii=False, indent=2)
             f.write('\n'); f.flush(); os.fsync(f.fileno())
+    # Finish the optional observation only after both contexts exit normally.
+    # No added disk I/O under either lock; the existing broker stores stdout.
+    for marks in boundaries.values():
+        marks['held_lower_bound_ns'] = marks['exit_before_ns'] - marks['entered_ns']
+        marks['enclosing_upper_bound_ns'] = marks['exited_ns'] - marks['enter_before_ns']
+    timing = dict(schema='word-owned-timing-v1', clock='process_monotonic_ns',
+                  pid=os.getpid(), run_id=session.run_id, contexts=boundaries,
+                  physical_flock_duration_ns=None,
+                  native_operation=dict(kind='native_phase' if native_operation is None else 'custom_native_operation',
+                      started_ns=native_started_ns, returned_ns=native_returned_ns,
+                      elapsed_ns=native_returned_ns - native_started_ns),
+                  service_inner_context_seconds=dict(wait=native.get('os_lock_wait_seconds'),
+                                                     held=native.get('os_lock_held_seconds')),
+                  logical_reservation=dict(ticket_id=ticket, duration_ns=None,
+                                           source='original_broker_required'))
     # The registered launcher prints this value exactly; Broker.run persists it.
     # This is not business acceptance and does not itself release any resource.
-    return {'native_receipt': pin(receipt_path)}
+    return {'native_receipt': pin(receipt_path), 'timing': timing}

@@ -71,6 +71,26 @@ selects this candidate yet. The original controller still needs actor/capacity
 validation and a fresh opt-in ticket in the existing FIFO; it cannot reuse or
 change an old ticket.
 
+The worker's successful return also includes optional `timing` metadata
+(`word-owned-timing-v1`) beside the unchanged `native_receipt` pin. It uses one
+process's `monotonic_ns` clock and is saved through the existing broker stdout;
+no additional file is written while either lock is held. For each outer focus
+and Word context, `enter_before_ns` / `entered_ns` bracket context entry, and
+`exit_before_ns` / `exited_ns` bracket normal context exit. The interval from
+`entered_ns` to `exit_before_ns` is a confirmed-held lower bound;
+`enter_before_ns` to `exited_ns` is the enclosing upper bound including entry
+waiting and exit overhead. These are context bounds, **not exact flock times**.
+If a caller already owns the reentrant Word lock, its physical ownership can
+start earlier and end later; `physical_flock_duration_ns` therefore stays null.
+The native-operation interval excludes the before/after observations; a custom
+operation is explicitly labelled and may contain more than `native_phase`.
+The service's existing inner-context seconds are retained separately and never
+renamed outer lock time. Logical reservation duration is null here: use the
+original broker's grant/release record for the included ticket ID. Timestamps
+from different processes or machines must not be subtracted. Timing is emitted
+only after normal context exit and does not authorize release, change the
+receipt schema, or replace any original failure/pending handling.
+
 Native validation must use owned synthetic documents under normal admission.
 The observation script uses application-name Apple Events: if Word exits between
 the running check and the call, macOS may relaunch it. PID/birth checks detect

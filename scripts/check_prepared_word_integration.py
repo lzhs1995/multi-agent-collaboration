@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import uuid
@@ -25,10 +26,12 @@ def run_worker(service, runtime, job):
     focus = Path(job['focus'])
     identity = focus.stat()
     instance = {'pid': 9001, 'birth': 'fixture start'}
+    observations = []
 
     def observe(owned, expected_instance=None):
         if owned != prepared['contract']['owned_document'] or expected_instance not in (None, instance):
             raise AssertionError('Unexpected observer target')
+        observations.append(time.monotonic_ns())
         return dict(word_instance=instance, documents=[], windows=[], active_document=None,
                     frontmost_bundle='com.microsoft.Word', modal=False)
 
@@ -46,10 +49,33 @@ def run_worker(service, runtime, job):
             raise AssertionError(f'Unexpected subprocess {program}')
         return subprocess.CompletedProcess(argv, 0, output, '')
 
-    return run_prepared_export(service, prepared, task_id=lease['task_id'], ticket=lease['id'],
+    result = run_prepared_export(service, prepared, task_id=lease['task_id'], ticket=lease['id'],
                                token=lease['token'], contract=job['approved'], runtime=runtime,
                                focus_lock=focus, focus_identity=[identity.st_dev, identity.st_ino],
                                observer=observe, runner=runner)
+    timing = result['timing']
+    word, focus = (timing['contexts'][name] for name in ('word', 'focus'))
+    native = timing['native_operation']
+    checks = unittest.TestCase()
+    checks.assertEqual(native['kind'], 'native_phase')
+    order = [focus['enter_before_ns'], focus['entered_ns'], word['enter_before_ns'],
+             word['entered_ns'], observations[0], native['started_ns'], native['returned_ns'],
+             observations[1], word['exit_before_ns'], word['exited_ns'],
+             focus['exit_before_ns'], focus['exited_ns']]
+    checks.assertEqual(order, sorted(order))
+    checks.assertEqual(native['elapsed_ns'], native['returned_ns'] - native['started_ns'])
+    for marks in (word, focus):
+        checks.assertEqual(marks['held_lower_bound_ns'], marks['exit_before_ns'] - marks['entered_ns'])
+        checks.assertEqual(marks['enclosing_upper_bound_ns'], marks['exited_ns'] - marks['enter_before_ns'])
+        checks.assertLessEqual(native['elapsed_ns'], marks['held_lower_bound_ns'])
+        checks.assertLessEqual(marks['held_lower_bound_ns'], marks['enclosing_upper_bound_ns'])
+    checks.assertIsNone(timing['physical_flock_duration_ns'])
+    checks.assertEqual(timing['logical_reservation'], dict(ticket_id=lease['id'], duration_ns=None,
+                                                        source='original_broker_required'))
+    native_result = json.loads((Path(prepared['manifest']['path']).parent / 'native-closed.json').read_text())
+    checks.assertEqual(timing['service_inner_context_seconds'],
+                       dict(wait=native_result['os_lock_wait_seconds'], held=native_result['os_lock_held_seconds']))
+    return result
 
 
 def main():
@@ -101,6 +127,8 @@ def main():
             checks.assertTrue(result['process_group_empty'])
             receipt = json.loads(result['stdout'])['native_receipt']
             observed = json.loads(Path(receipt['path']).read_text())
+            checks.assertNotIn('timing', observed)  # Original native receipt schema stays unchanged.
+            checks.assertEqual(json.loads(result['stdout'])['timing']['run_id'], contract['run_id'])
             checks.assertEqual(observed['run_id'], contract['run_id'])
             checks.assertEqual(observed['resource_lease']['id'], ticket['id'])
             checks.assertEqual(observed['output']['path'], contract['frozen_output'])
@@ -112,7 +140,8 @@ def main():
             checks.assertEqual((release['status'], release['invocations']), ('RELEASED', 1))
             checks.assertTrue(release['release_proof']['owned_native_closed'])
             checks.assertFalse(output.exists())  # The native-only worker leaves publication to QA.
-            print('PASS: pregrant staging, contract mismatch refusal, child dispatch, replay refusal, RELEASED/1')
+            print('PASS: pregrant staging, contract mismatch refusal, child dispatch, nested context timing, '
+                  'unchanged receipt, replay refusal, RELEASED/1')
         finally:
             broker.db.close()
 
