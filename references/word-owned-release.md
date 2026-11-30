@@ -1,0 +1,86 @@
+# Pure Word transaction release candidate
+
+This is an opt-in **development candidate**, not an installed executor. It does
+not grant permission to operate on a user's active document. Native validation
+must first use owned synthetic documents. Existing S39 tickets and execution
+packages keep their original controller, attempts and six-zero contract.
+
+The proposed `Broker.request(..., word_transaction=contract)` creates a new
+ticket in the same `word-zotero` FIFO. It never upgrades an existing ticket.
+The separate contract table leaves all historical ticket/resource rows intact.
+`grant`, external locks and pending/PGID checks keep the same conflict domain.
+An opted-in ticket allows one `run` invocation, with its original result stored.
+`release` verifies the bound native receipt and frozen PDF instead of querying
+Zotero. Legacy requests and releases retain the original behavior.
+
+Contract schema `word-owned-transaction-v1` has exactly these keys:
+`schema`, `run_id` (UUID), `owned_document` (absolute DOCX path),
+`frozen_output` (absolute PDF path), `input_sha256` (64 lowercase hex digits).
+For new prepared-export callers, use
+`word_owned_worker.prepare_bound_export(service, source, output)` **before**
+request/grant. It calls Office `prepare_pdf`, creates the actual private copy
+and output claim, and returns `schema`, the pinned `manifest`, and `contract`.
+Persist that return value with the new controller's inputs and request the
+returned contract. After normal grant/actor/capacity checks, call
+`run_prepared_export(service, prepared, task_id=..., ticket=..., token=...,
+contract=approved_contract, runtime=original_runtime, focus_lock=...,
+focus_identity=..., observer=...)`. This uses Office `export_prepared` and the
+same run_id, copy, claim, source/output paths, worker and code identity.
+
+The Office `native_executor(session)` extension wraps the existing native
+phase with the worker's observations and focus lock. Source/copy adoption
+hashing and the durable dispatch intent run before that wrapper acquires those
+locks. The worker's native operation still calls the original `native_phase`
+and shared Word lock. Unknown/failure retains the original intent and private
+evidence; it never prepares again, generates a new run, or overwrites a result.
+The caller receives the original native receipt only after service finalization
+also confirms unchanged input. This is native closure, with offline QA still
+outstanding; the controller retains responsibility for release.
+
+The older `plan_contract` and fresh-session `run_bound_session` entry remain
+available to their existing callers. `plan_contract` is a historical path-only
+plan requiring its separate run_id constructor candidate; it does not prepare
+a copy and is not the new pregrant entry. A prepared session cannot call
+`run_bound_session` directly before Office consumes its dispatch intent.
+Existing tickets and frozen launchers retain their original entry.
+
+The native receipt schema `word-owned-native-v1` binds `task_id`,
+`resource_lease` (`id`, `token`), `contract_sha256` (canonical JSON SHA256),
+`run_id`, `owned_document`, `input_sha256`, `native_closed=true`, `pending=false`,
+`pgid` and `output` (`path`, `bytes`, `sha256`). The receipt's `before` and `after`
+are Word-only observations, each containing exactly `word_instance` (`pid`,
+`birth`), `documents`, `windows`, `active_document`, `frontmost_bundle`, `modal`.
+Each document contains `path`, `saved` and `text_sha256`; each window contains
+`document`, `name`, `visible`, `state`. Unknown/incomplete observations refuse
+release. Before and after must agree and exclude the owned target. They must be
+captured under the existing Word and desktop-focus locks, with no Zotero call.
+
+Equal endpoint observations do not prove absence of transient focus changes,
+manual edits or changes to every Word object. The result expressly reports
+`focus_continuity_verified=false`, `documents_verified=false` and
+`zotero_internal_idle_verified=false`. It verifies the owned transaction's close
+and frozen output, and equality of the recorded observations only. It must not
+be labelled global six-zero, manuscript acceptance, or a no-interruption promise.
+
+`word_owned_observer.observe` captures these Word observations;
+`word_owned_worker.run_bound_session` binds the second observation to the first
+instance, persists the receipt before worker termination, and returns its pin
+for the launcher's stdout. The worker holds the original focus inode and the
+same reentrant Word runtime lock as the export service. No production adapter
+selects this candidate yet. The original controller still needs actor/capacity
+validation and a fresh opt-in ticket in the existing FIFO; it cannot reuse or
+change an old ticket.
+
+Native validation must use owned synthetic documents under normal admission.
+The observation script uses application-name Apple Events: if Word exits between
+the running check and the call, macOS may relaunch it. PID/birth checks detect
+replacement but cannot prevent that race. This candidate therefore does not
+promise non-launching observation or eligibility for a user's active document.
+This remains an unresolved production-enablement limitation, not an extra
+research or manuscript review requirement.
+
+Keep native and offline-QA outcomes separate. An offline QA failure after a
+known close can release; unknown close, pending, live child, changed observation
+or changed frozen output cannot. Invocation intent is consumed before spawning;
+a failed/unknown spawn is not refunded or replayed. No automatic closing,
+retrying or pending clearing.
