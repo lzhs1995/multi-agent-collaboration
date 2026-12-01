@@ -433,6 +433,33 @@ class HerdrRosterTests(unittest.TestCase):
                 screen = "\n".join((upper, prompt, bottom, footer))
                 self.assertEqual(inspect_pane_compose_draft(screen)["compose_state"], expected)
 
+    def test_ultracode_multiline_footer_from_claude_visible_screen(self):
+        # c4-multiagent/w1:pC, 2026-12-01. Replace repository and task text.
+        upper = "─" * 166 + " ultracode ─"
+        lower = "─" * len(upper)
+        footer = ("  [Opus 5.5] │ tasks/review git:(review/topic* ↑13) │ ⏱️  1243h 28m\n"
+                  "  上下文 ██░░░░░░░░ 15%\n"
+                  "  2 CLAUDE.md | 2 规则 | 8 MCPs | 7 钩子\n"
+                  "  ✓ Bash ×18 | ✓ Read ×1 | ✓ Write ×1\n"
+                  "  ✓ general-purpose: Review file (<1s)\n"
+                  "  ✓ general-purpose: Check file (<1s)\n"
+                  "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent")
+        screen = "\n".join((upper, "❯", lower, footer))
+        for candidate, expected in (
+            (screen, "empty"),
+            (screen.replace("❯", "❯ pending input"), "draft"),
+            (screen.replace("❯", "❯\n  ✓ general-purpose: Typed input (<1s)"), "draft"),
+            (screen.replace("❯", "›"), "unknown"),
+            (screen.replace(upper, lower), "unknown"),
+            (screen.replace("  2 CLAUDE.md", "  Allow command?\n  2 CLAUDE.md"), "unknown"),
+            (screen.splitlines()[:-1], "unknown"),
+            (screen + "\n  1. Yes", "unknown"),
+        ):
+            if isinstance(candidate, list):
+                candidate = "\n".join(candidate)
+            with self.subTest(expected=expected, candidate=candidate):
+                self.assertEqual(inspect_pane_compose_draft(candidate)["compose_state"], expected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

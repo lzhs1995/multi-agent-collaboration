@@ -16,6 +16,23 @@ UNREGISTERED = "Herdr has not recognized the target. The pane read may proceed."
 FALLBACK = "Registered target: prefer the draft check and herdr agent prompt. Protected terminal fallback may proceed."
 UNKNOWN = "Herdr roster unavailable or target ambiguous. Continuing with the sender's existing draft checks."
 NAME = "Name the destination first. Run herdr-roster audit in its session and use the suggested herdr-roster quick-set command."
+NAME_ADVISORY = "Destination naming is incomplete. Passing the task; its session owner can run herdr-roster audit and quick-set."
+
+
+def targets_caller_session(session):
+    if session is None:
+        return True
+    # Herdr selects an explicit session independently of inherited socket overrides.
+    inherited = os.environ.get("HERDR_SOCKET_PATH")
+    if inherited:
+        from pathlib import Path
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr"
+        directory = config if session == "default" else config / "sessions" / session
+        try:
+            return (directory / "herdr.sock").samefile(inherited)
+        except OSError:
+            return False
+    return session == os.environ.get("HERDR_SESSION")
 
 
 def shell_commands(payload):
@@ -147,7 +164,9 @@ def evaluate(payload, query=roster_rows):
                                  if w["workspace_id"] == pane["workspace_id"])
                 label = (workspace.get("label") or "").strip().lower()
                 if not (pane.get("label") or "").strip() or label in {"", "cnm"}:
-                    return "deny", NAME
+                    if targets_caller_session(session):
+                        return "deny", NAME
+                    warnings.append(NAME_ADVISORY)
         except (KeyError, ValueError, TypeError, AttributeError, StopIteration, OSError, subprocess.SubprocessError):
             warnings.append(UNKNOWN)
     if warnings:

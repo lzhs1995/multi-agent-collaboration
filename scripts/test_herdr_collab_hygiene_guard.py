@@ -1,7 +1,11 @@
 import contextlib
 import io
 import json
+import os
+from pathlib import Path
+import socket
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -55,6 +59,51 @@ class HygieneTest(unittest.TestCase):
         self.assertEqual("allow", self.action("herdr agent prompt reviewer '[DONE:x] quoted [TASK:x]'"))
         self.assertEqual("allow", self.action("herdr agent prompt reviewer '[ACK:x] ok'"))
         self.assertEqual("warn", self.action("herdr pane send-text w1:p1 '[DONE:abc] ok'"))
+
+    def test_rule_b_local_and_cross_session(self):
+        task = "agent prompt reviewer '[TASK:abc] run'"
+        self.rows["workspace"][0]["label"] = "cnm"
+        with patch.dict(os.environ, {"HERDR_SESSION": "home"}, clear=True):
+            self.assertEqual("deny", self.action("herdr " + task))
+            self.assertEqual("deny", self.action("herdr --session home " + task))
+            self.assertEqual("warn", self.action("herdr --session=ccc " + task))
+            self.assertEqual("deny", self.action("sleep 1; herdr --session ccc agent read reviewer"))
+            self.assertEqual("warn", self.action("herdr --session ccc pane send-text w1:p1 '[DONE:abc] ok'"))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual("warn", self.action("herdr --session home " + task))
+
+    def test_rule_b_socket_overrides_stale_session_name(self):
+        task = "pane send-text w1:p2 '[TASK:x] run'"
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "herdr"
+            current = config / "sessions" / "home" / "herdr.sock"
+            current.parent.mkdir(parents=True)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(current))
+                alias = Path(tmp) / "alias.sock"
+                alias.symlink_to(current)
+                env = {"XDG_CONFIG_HOME": tmp, "HERDR_SESSION": "ccc", "HERDR_SOCKET_PATH": str(alias)}
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertEqual("deny", self.action("herdr --session home " + task))
+                    self.assertEqual("warn", self.action("herdr --session ccc " + task))
+                    os.environ["HERDR_SOCKET_PATH"] = str(Path(tmp) / "missing.sock")
+                    self.assertEqual("warn", self.action("herdr --session ccc " + task))
+                (config / "herdr.sock").symlink_to(current)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertEqual("deny", self.action("herdr --session default " + task))
+
+    def test_cross_session_warning_reaches_hook_stderr(self):
+        payload = event("herdr --session ccc agent prompt reviewer '[TASK:x] private_body'")
+        self.rows["workspace"][0]["label"] = "cnm"
+        evaluate = guard.evaluate
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"HERDR_SESSION": "home"}, clear=True), patch.object(
+                guard, "evaluate", lambda value: evaluate(value, self.query)), patch(
+                "sys.stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(
+                stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(0, guard.main())
+        self.assertEqual("", stdout.getvalue())
+        self.assertEqual(guard.NAME_ADVISORY, stderr.getvalue().strip())
 
     def test_ordinary_command_edit_and_other_events(self):
         self.assertEqual("allow", self.action("ls", "functions.exec_command"))

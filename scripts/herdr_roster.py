@@ -44,6 +44,14 @@ ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;:]*m")
 COMPOSE_BORDER_RE = re.compile(r"^─{4,}$")
 CLAUDE_ULTRACODE_BORDER = re.compile(r"─{8,} ultracode ─")
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
+ULTRACODE_FOOTER_RE = re.compile(
+    r"  \[Opus [0-9]+\.[0-9]+\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\) │ ⏱️? +[0-9]+h [0-9]+m\n"
+    r"  上下文 [█░]{10} (?:100|[0-9]{1,2})%\n"
+    r"  [0-9]+ CLAUDE\.md \| (?:[0-9]+ 规则 \| )?[0-9]+ MCPs \| [0-9]+ 钩子\n"
+    r"  ✓ [A-Za-z]+ ×[0-9]+(?: \| ✓ [A-Za-z]+ ×[0-9]+)*\n"
+    r"(?:  ✓ general-purpose: [^\n│|]+ \(<1s\)\n)*"
+    r"  ⏵⏵ bypass permissions on \(shift\+tab to cycle\) · ← 1 agent"
+)
 
 
 def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
@@ -87,7 +95,12 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
                 if i != index]
     if any(contents):
         return result("draft", "MULTILINE_COMPOSER_CONTENT")
-    if contents or any(line.strip() and not MODEL_STATUS_RE.fullmatch(line) for line in lines[last + 1:]):
+    footer = lines[last + 1:]
+    simple_footer = all(not line.strip() or MODEL_STATUS_RE.fullmatch(line) for line in footer)
+    measured_footer = (CLAUDE_ULTRACODE_BORDER.fullmatch(upper)
+                       and lines[index].strip() == "❯"
+                       and ULTRACODE_FOOTER_RE.fullmatch("\n".join(footer).rstrip()))
+    if contents or not (simple_footer or measured_footer):
         return result("unknown", "MULTILINE_OR_STALE_COMPOSER")
     return result("empty", "VISIBLE_EMPTY_BOUNDED_COMPOSER")
 
