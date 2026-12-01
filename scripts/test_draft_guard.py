@@ -73,14 +73,14 @@ class DraftGuardTests(unittest.TestCase):
             with self.subTest(raw=raw):
                 r=check("herdr","named","w1:pC",lambda *a,**kw:SimpleNamespace(returncode=0,stdout=raw))
                 self.assertEqual(r["compose_state"],"unknown")
-    def test_visible_pane_read_returns_plain_text(self):
+    def test_visible_pane_read_requests_styling(self):
         calls=[]
         def runner(argv,**kw):
             calls.append(argv)
             return SimpleNamespace(returncode=0,stdout="────\n❯ \n────\n  [Opus] | 12%")
         r=check("herdr","named","w1:pC",runner)
         self.assertEqual(r["compose_state"],"empty")
-        self.assertEqual(calls,[["herdr","--session","named","pane","read","w1:pC","--source","visible","--format","text"]])
+        self.assertEqual(calls,[["herdr","--session","named","pane","read","w1:pC","--source","visible","--raw"]])
         self.assertFalse(r["input_sent"])
 
 if __name__ == "__main__": unittest.main()

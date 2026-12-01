@@ -43,15 +43,70 @@ PROMPT_LINE_RE = re.compile(r"^\s*(?:❯|›)\s*(.*)$")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;:]*m")
 COMPOSE_BORDER_RE = re.compile(r"^─{4,}$")
 CLAUDE_ULTRACODE_BORDER = re.compile(r"─{8,} ultracode ─")
+CLAUDE_EMPTY_CURSOR = "\x1b[0m\x1b[38;2;153;153;153m❯\xa0\x1b[0m\x1b[7m \x1b[0m"
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
-ULTRACODE_FOOTER_RE = re.compile(
-    r"  \[Opus [0-9]+\.[0-9]+\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\) │ ⏱️? +[0-9]+h [0-9]+m\n"
+CLAUDE_FOOTER_RE = re.compile(
+    r"  \[Opus [0-9]+\.[0-9]+\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\) │ ⏱️? +(?:[0-9]+h )?[0-9]+m\n"
     r"  上下文 [█░]{10} (?:100|[0-9]{1,2})%\n"
     r"  [0-9]+ CLAUDE\.md \| (?:[0-9]+ 规则 \| )?[0-9]+ MCPs \| [0-9]+ 钩子\n"
-    r"  ✓ [A-Za-z]+ ×[0-9]+(?: \| ✓ [A-Za-z]+ ×[0-9]+)*\n"
-    r"(?:  ✓ general-purpose: [^\n│|]+ \(<1s\)\n)*"
+    r"(?P<tools>  (?P<running>◐ Bash: [\w./~+-]+ \| )?✓ [A-Za-z]+ ×[0-9]+(?: \| ✓ [A-Za-z]+ ×[0-9]+)*\n"
+    r"(?:  ✓ (?:general-purpose|agent): [^\n│|]+ \(<1s\)\n)*)?"
     r"  ⏵⏵ bypass permissions on \(shift\+tab to cycle\) · ← 1 agent"
 )
+
+
+CODEX_PROMPT_RE = re.compile(r"^[›»] (.*)$")
+CODEX_STATUS_RE = re.compile(
+    r"  [^·\n]+ · [^·\n]+ · Context (?:100|[0-9]{1,2})% (?:used|left)"
+    r"(?: · \d+[KM] window)?(?: · Fast)?(?: · Main \[default\])? *"
+)
+CODEX_WARNINGS = r"⚠ \d+ warnings? · f2 to view"
+CODEX_KEYS_RE = re.compile(
+    r"(?:  (?:← for agents · )?\? for shortcuts"
+    r"(?: +(?:Goal achieved|Pursuing goal) \([0-9dhms ]+\))?"
+    rf"(?: +(?:· )?{CODEX_WARNINGS})?| +{CODEX_WARNINGS}) *"
+)
+# Herdr's visible ANSI rows reset styling between runs. A color channel
+# equal to 2 is not the SGR dim attribute.
+CODEX_BG = r"\x1b\[48;2;[0-9]{1,3};[0-9]{1,3};[0-9]{1,3}m"
+CODEX_PADDING_RE = re.compile(rf"\x1b\[0m{CODEX_BG} +\x1b\[0m")
+CODEX_PLACEHOLDER = "Ask Codex to do anything"
+CODEX_ARROW = rf"\x1b\[0m\x1b\[1m(?:\x1b\[38;2;\d+;\d+;\d+m)?{CODEX_BG}[›»]"
+CODEX_MERGED_LITERAL_RE = re.compile(rf"{CODEX_ARROW}\x1b\[0m{CODEX_BG} {CODEX_PLACEHOLDER} +\x1b\[0m")
+CODEX_HINT_RE = re.compile(
+    rf"{CODEX_ARROW}"
+    rf"\x1b\[0m{CODEX_BG} \x1b\[0m(?P<dim>\x1b\[2m)?{CODEX_BG}"
+    rf"{CODEX_PLACEHOLDER}\x1b\[0m{CODEX_BG} +\x1b\[0m"
+)
+
+
+def inspect_codex_composer(raw_lines, lines, index):
+    lower = len(lines) - 3
+    if (not 0 < index < lower or not CODEX_STATUS_RE.fullmatch(lines[-2])
+            or not CODEX_KEYS_RE.fullmatch(lines[-1])
+            or not CODEX_PADDING_RE.fullmatch(raw_lines[index - 1])
+            or raw_lines[lower] != raw_lines[index - 1]):
+        return "unknown", "CODEX_COMPOSER_LAYOUT_UNRECOGNISED"
+    continuation = lines[index + 1:lower]
+    if continuation:
+        if any(row.strip() for row in continuation):
+            return "draft", "VISIBLE_CODEX_MULTILINE_INPUT"
+        return "unknown", "CODEX_COMPOSER_LAYOUT_UNRECOGNISED"
+    body = CODEX_PROMPT_RE.fullmatch(lines[index]).group(1).rstrip()
+    if body != CODEX_PLACEHOLDER:
+        if body:
+            return "draft", "VISIBLE_CODEX_INPUT"
+        return "unknown", "CODEX_INPUT_STATE_UNOBSERVED"
+    if len(lines[index]) != len(lines[lower]):
+        return "unknown", "CODEX_PLACEHOLDER_OR_LITERAL"
+    raw_prompt = raw_lines[index]
+    hint = CODEX_HINT_RE.fullmatch(raw_prompt)
+    if CODEX_MERGED_LITERAL_RE.fullmatch(raw_prompt) or (hint and not hint["dim"]):
+        return "draft", "VISIBLE_CODEX_LITERAL_HINT"
+    if not hint:
+        return "unknown", "CODEX_PLACEHOLDER_OR_LITERAL"
+    # The same hint is rendered while the paste-burst buffer holds input.
+    return "unknown", "CODEX_PLACEHOLDER_VISIBLE_BUFFER_UNOBSERVED"
 
 
 def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
@@ -73,6 +128,16 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     if any(ord(c) < 32 and c not in "\n\t" for c in clean):
         return result("unknown", "UNSUPPORTED_TERMINAL_CONTROL")
     lines = clean.splitlines()[-18:]
+    codex = [i for i, line in enumerate(lines) if CODEX_PROMPT_RE.fullmatch(line)]
+    if codex and not any(line.lstrip().startswith("❯") for line in lines[codex[-1]:]):
+        if len(codex) != 1:
+            return result("unknown", "PROMPT_MISSING_OR_AMBIGUOUS")
+        index = codex[0]
+        # A legacy bounded composer also uses ›. Let the existing parser
+        # check its lower border, other prompts and footer.
+        if not (lines[index].startswith("›") and index > 0
+                and COMPOSE_BORDER_RE.fullmatch(lines[index - 1].rstrip())):
+            return result(*inspect_codex_composer(screen_text.splitlines()[-18:], lines, index))
     prompts = [(i, PROMPT_LINE_RE.match(line)) for i, line in enumerate(lines)]
     prompts = [(i, match) for i, match in prompts if match is not None]
     if len(prompts) != 1:
@@ -97,9 +162,15 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
         return result("draft", "MULTILINE_COMPOSER_CONTENT")
     footer = lines[last + 1:]
     simple_footer = all(not line.strip() or MODEL_STATUS_RE.fullmatch(line) for line in footer)
-    measured_footer = (CLAUDE_ULTRACODE_BORDER.fullmatch(upper)
-                       and lines[index].strip() == "❯"
-                       and ULTRACODE_FOOTER_RE.fullmatch("\n".join(footer).rstrip()))
+    status = CLAUDE_FOOTER_RE.fullmatch("\n".join(footer).rstrip())
+    # The active empty cursor is a single inverse-video space. Requiring the
+    # full raw row also distinguishes a blank that a user typed next to it.
+    empty_cursor = screen_text.splitlines()[-18:][index] == CLAUDE_EMPTY_CURSOR
+    measured_footer = (lines[index].strip() == "❯" and status
+                       and (empty_cursor or status["running"]
+                            or (status["tools"] and CLAUDE_ULTRACODE_BORDER.fullmatch(upper))))
+    if empty_cursor and not any(line.strip() for line in footer):
+        return result("unknown", "CLAUDE_FOOTER_MISSING")
     if contents or not (simple_footer or measured_footer):
         return result("unknown", "MULTILINE_OR_STALE_COMPOSER")
     return result("empty", "VISIBLE_EMPTY_BOUNDED_COMPOSER")
@@ -111,7 +182,7 @@ def check_pane_compose_draft(binary: str, session: str, pane: str, runner=subpro
               **inspect_pane_compose_draft("")}
     try:
         proc = runner([binary, "--session", session, "pane", "read", pane,
-                       "--source", "visible", "--format", "text"],
+                       "--source", "visible", "--raw"],
                       capture_output=True, text=True, timeout=8, check=False)
         if proc.returncode != 0:
             report["reason"] = "PANE_READ_FAILED"
