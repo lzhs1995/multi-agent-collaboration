@@ -69,6 +69,31 @@ class ClaudeP6ComposerTest(unittest.TestCase):
                 with self.subTest(kind=kind, expected=expected):
                     self.assertEqual(expected, inspect_pane_compose_draft(mutated)["compose_state"])
 
+    def test_fresh_claude_21303_first_screen(self):
+        # Observed in the first linxi-s1 frame before any prompt or tool call.
+        cursor = "❯\xa0\x1b[0m\x1b[7m \x1b[0m"
+        border = "─" * 119
+        screen = "\n".join((
+            "Claude Code v2.1.303", "", border, cursor, border,
+            "  [Opus 5 (1M context)] │ tasks/review git:(ops/topic* ↑13)",
+            "  上下文 ░░░░░░░░░░ 0%",
+            "  2 CLAUDE.md | 2 规则 | 8 MCPs | 7 钩子",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent",
+        ))
+        for candidate, expected in (
+            (screen, "empty"),
+            (screen.replace(cursor, "❯"), "unknown"),
+            (screen.replace("❯\xa0", "❯\xa0 "), "unknown"),
+            (screen.replace("❯\xa0", "❯\xa0draft"), "draft"),
+            (screen.replace(cursor, cursor + "\nsecond line"), "draft"),
+            (screen.replace(border, border[:-1], 1), "unknown"),
+            (screen.replace("[Opus 5 (1M context)]", "[Select a model]"), "unknown"),
+            (screen.rsplit("\n", 1)[0], "unknown"),
+            (screen + "\n  1. Continue", "unknown"),
+        ):
+            with self.subTest(expected=expected, candidate=candidate):
+                self.assertEqual(expected, inspect_pane_compose_draft(candidate)["compose_state"])
+
 
 if __name__ == "__main__":
     unittest.main()

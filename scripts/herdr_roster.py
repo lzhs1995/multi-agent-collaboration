@@ -43,10 +43,11 @@ PROMPT_LINE_RE = re.compile(r"^\s*(?:❯|›)\s*(.*)$")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;:]*m")
 COMPOSE_BORDER_RE = re.compile(r"^─{4,}$")
 CLAUDE_ULTRACODE_BORDER = re.compile(r"─{8,} ultracode ─")
-CLAUDE_EMPTY_CURSOR = "\x1b[0m\x1b[38;2;153;153;153m❯\xa0\x1b[0m\x1b[7m \x1b[0m"
+CLAUDE_EMPTY_CURSOR_RE = re.compile(r"(?:\x1b\[0m\x1b\[38;2;153;153;153m)?❯\xa0\x1b\[0m\x1b\[7m \x1b\[0m")
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
 CLAUDE_FOOTER_RE = re.compile(
-    r"  \[Opus [0-9]+\.[0-9]+\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\) │ ⏱️? +(?:[0-9]+h )?[0-9]+m\n"
+    r"  \[Opus (?:[0-9]+\.[0-9]+|5 \(1M context\))\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\)"
+    r"(?P<timer> │ ⏱️? +(?:[0-9]+h )?[0-9]+m)?\n"
     r"  上下文 [█░]{10} (?:100|[0-9]{1,2})%\n"
     r"  [0-9]+ CLAUDE\.md \| (?:[0-9]+ 规则 \| )?[0-9]+ MCPs \| [0-9]+ 钩子\n"
     r"(?P<tools>  (?P<running>◐ Bash: [\w./~+-]+ \| )?✓ [A-Za-z]+ ×[0-9]+(?: \| ✓ [A-Za-z]+ ×[0-9]+)*\n"
@@ -165,10 +166,12 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     status = CLAUDE_FOOTER_RE.fullmatch("\n".join(footer).rstrip())
     # The active empty cursor is a single inverse-video space. Requiring the
     # full raw row also distinguishes a blank that a user typed next to it.
-    empty_cursor = screen_text.splitlines()[-18:][index] == CLAUDE_EMPTY_CURSOR
+    empty_cursor = CLAUDE_EMPTY_CURSOR_RE.fullmatch(screen_text.splitlines()[-18:][index])
+    timed_activity = status and status["timer"] and (
+        status["running"] or (status["tools"] and CLAUDE_ULTRACODE_BORDER.fullmatch(upper))
+    )
     measured_footer = (lines[index].strip() == "❯" and status
-                       and (empty_cursor or status["running"]
-                            or (status["tools"] and CLAUDE_ULTRACODE_BORDER.fullmatch(upper))))
+                       and (empty_cursor or timed_activity))
     if empty_cursor and not any(line.strip() for line in footer):
         return result("unknown", "CLAUDE_FOOTER_MISSING")
     if contents or not (simple_footer or measured_footer):
