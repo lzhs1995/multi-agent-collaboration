@@ -64,6 +64,44 @@ def shell_commands(payload):
     return [command] if isinstance(command, str) else []
 
 
+def split_session(args):
+    """Mirror Herdr's global argument scan before dispatch to a subcommand."""
+    session = None
+    remaining = []
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            remaining.append(token)
+            remaining.extend(tokens)
+            break
+        if token == "--session":
+            session = next(tokens, "")
+        elif token.startswith("--session="):
+            session = token.partition("=")[2]
+        else:
+            remaining.append(token)
+    if session is not None and (session in {".", ".."} or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", session)):
+        return None, []
+    return session, remaining
+
+
+def pane_read_target(args):
+    """Find the pane after any leading read options, before shell redirections."""
+    tokens = iter(args)
+    for token in tokens:
+        option, equals, _ = token.partition("=")
+        if option in {"--source", "--lines", "--format"}:
+            if not equals and next(tokens, None) is None:
+                return None
+        elif token in {"--raw", "--ansi"}:
+            continue
+        elif token.startswith("-"):
+            return None
+        else:
+            return token
+    return None
+
+
 def operations(command):
     """Find literal CLI invocations, without running shell expansions or parsing message bodies."""
     if "herdr" not in command or "<<" in command:
@@ -83,18 +121,13 @@ def operations(command):
             slept = True
         if binary != "herdr":
             continue
-        session = None
-        if args[:1] == ["--session"] and len(args) >= 2:
-            session = args[1]
-            args = args[2:]
-        elif args and args[0].startswith("--session="):
-            session = args.pop(0).partition("=")[2]
-        if session is not None and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", session):
-            continue
+        session, args = split_session(args)
         if len(args) < 3:
             continue
         group, verb, target = args[:3]
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_:-]*", target):
+        if (group, verb) == ("pane", "read"):
+            target = pane_read_target(args[2:])
+        if not target or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_:-]*", target):
             continue
         if slept and group in {"agent", "pane"} and verb == "read":
             calls.append((session, target, "read"))

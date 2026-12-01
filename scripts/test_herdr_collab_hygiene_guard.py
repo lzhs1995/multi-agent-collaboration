@@ -38,6 +38,53 @@ class HygieneTest(unittest.TestCase):
         self.assertEqual("warn", self.action("sleep 5 && /opt/homebrew/bin/herdr pane read w1:p2"))
         self.assertEqual("allow", self.action("herdr pane read w1:p1 --lines 10"))
 
+    def test_pane_read_options_before_target_with_trailing_session(self):
+        self.assertEqual([("other", "w1:p2", "read")], guard.operations(
+            "sleep 1; herdr pane read --source visible --lines=1 --ansi w1:p2 --session other"))
+
+    def test_session_on_piped_read_after_completion_message(self):
+        command = (
+            'herdr --session other agent prompt w1:p8 "[DONE:x] checked --session decoy" 2>&1 | tail -3; '
+            'sleep 20; herdr pane read w1:p8 --session other --source recent --lines 12 2>&1 '
+            '| grep -n "checked" | head -3'
+        )
+        self.assertEqual([("other", "w1:p8", "read")], guard.operations(command))
+
+    def test_task_session_selector_at_each_argument_boundary(self):
+        args = ["agent", "prompt", "reviewer", "'[TASK:x] check'", "--wait"]
+        self.rows["workspace"][0]["label"] = "cnm"
+        with patch.dict(os.environ, {"HERDR_SESSION": "local"}, clear=True):
+            for selector in ("--session other", "--session=other"):
+                for position in range(len(args) + 1):
+                    cmd = "herdr " + " ".join(args[:position] + [selector] + args[position:])
+                    with self.subTest(cmd=cmd):
+                        self.calls.clear()
+                        self.assertEqual("warn", self.action(cmd))
+                        self.assertEqual([("other", g) for g in ("agent", "pane", "workspace")],
+                                         [call[:2] for call in self.calls])
+
+    def test_session_selector_stops_at_double_dash_and_preserves_quoted_text(self):
+        # pane send-text joins the trailing argv verbatim, including the standalone --.
+        message = "'[TASK:x] document --session=decoy and --session other'"
+        with patch.dict(os.environ, {"HERDR_SESSION": "home"}, clear=True):
+            for args, expected in ((f"pane send-text w1:p2 {message} -- --session=other", None),
+                                   (f"--session=other pane send-text w1:p2 {message} -- --session home", "other"),
+                                   (f"--session other pane send-text w1:p2 {message} --session=home", "home")):
+                with self.subTest(args=args):
+                    self.calls.clear()
+                    self.assertEqual("warn" if expected == "other" else "deny", self.action("herdr " + args))
+                    self.assertEqual({expected}, {call[0] for call in self.calls})
+
+    def test_poll_uses_selected_session_registration_for_same_pane_id(self):
+        def query(session, group, deadline):
+            self.assertEqual("agent", group)
+            return self.rows[group] if session == "registered" else []
+
+        for first, last, expected in (("registered", "shell", "warn"), ("shell", "registered", "deny")):
+            with self.subTest(last=last):
+                command = f"sleep 5; herdr --session={first} pane read w1:p1 --lines 2 --session {last}"
+                self.assertEqual(expected, guard.evaluate(event(command), query)[0])
+
     def test_quotes_comments_and_examples_are_data(self):
         for command in ["echo 'sleep 30; herdr pane read w1:p1'", "sleep 4 # herdr agent read reviewer",
                         "cat <<'NOTE'\nsleep 1; herdr pane read w1:p1\nNOTE",
