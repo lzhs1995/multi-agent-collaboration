@@ -1,22 +1,29 @@
 import json
+import argparse
+import contextlib
+import io
 from pathlib import Path
 import socket as pysocket
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from herdr_roster import (
     RosterError,
     apply_roster_manifest,
+    audit_snapshot,
     collect_session_snapshot,
     derive_spatial_codes,
     detect_herdr_caller_env,
     format_pane_label,
     infer_process_kind,
     inspect_pane_compose_draft,
+    main,
+    quick_set_manifest,
     sanitize_agent_code,
 )
 
@@ -181,6 +188,75 @@ def sample_responses():
 
 
 class HerdrRosterTests(unittest.TestCase):
+    def snapshot(self):
+        return collect_session_snapshot("c4-multiagent", herdr_bin="herdr", runner=FakeRunner(sample_responses()))
+
+    def make_manifest(self, snap, **options):
+        caller = {"inside_herdr": True, "socket_path": snap["socket"], "pane_id": "w1:pD"}
+        args = argparse.Namespace(**dict({"workspace": None, "workspace_id": None, "tab": [],
+                                         "pane": [], "agent": []}, **options))
+        return quick_set_manifest(snap, caller, args)
+
+    def test_audit_four_layers_and_recognition_with_shell_exemption(self):
+        snap = self.snapshot()
+        result = audit_snapshot(snap)
+        self.assertEqual({i["code"] for i in result["issues"]},
+                         {"WORKSPACE_LABEL_MISSING", "TAB_LABEL_MISSING", "PANE_LABEL_MISSING_OR_STALE",
+                          "AGENT_NAME_MISSING_OR_INVALID", "AGENT_UNRECOGNIZED_BY_HERDR"})
+        self.assertIn({"code": "AGENT_UNRECOGNIZED_BY_HERDR", "target": "w1:p3"}, result["issues"])
+        self.assertTrue(all("--dry-run" in cmd for cmd in result["quick_set_templates"]))
+        snap["workspaces"][0]["label"] = "Project"
+        for tab in snap["tabs"]:
+            tab["label"] = "Research"
+        for p in snap["panes"]:
+            if p["pane_id"] == "w1:p3":
+                p["effective_kind"] = "shell"
+                continue
+            p["pane_label"] = format_pane_label(tab_index=p["tab_index"], spatial_code=p["spatial"],
+                                                 pane_id=p["pane_id"], role_tag="REV-CC", duty="Review")
+            p["agent_name"] = p["pane_id"].split(":")[1].lower()
+        self.assertEqual(audit_snapshot(snap)["issues"], [])
+        with patch("herdr_roster.collect_session_snapshot", return_value=snap), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["audit", "--session", "c4-multiagent"]), 0)
+            snap["panes"][0]["pane_label"] = "[T9·Y|p9] REV-CC"
+            self.assertEqual(main(["audit", "--session", "c4-multiagent"]), 4)
+
+    def test_quick_set_only_selected_metadata_and_named_workspace(self):
+        snap = self.snapshot()
+        manifest = self.make_manifest(snap, workspace="Project", tab=["w1:t6=T2-Research"],
+                                      pane=["w1:pD:REV-CX:Review:review-d"], agent=["w1:pC=review-c"])
+        responses = sample_responses()
+        responses[("workspace", "list")]["result"]["workspaces"].append({"workspace_id": "w2", "label": "Keep"})
+        p = responses[("pane", "list")]["result"]["panes"][4]
+        p["label"] = "Keep existing label"
+        result = apply_roster_manifest(manifest, runner=FakeRunner(responses), herdr_bin="herdr")
+        commands = [arg[3:] for arg in result["planned_commands"]]
+        self.assertEqual(commands, [["workspace", "rename", "w1", "Project"], ["tab", "rename", "w1:t6", "T2-Research"],
+                                    ["pane", "rename", "w1:pD", "[T2·LD|pD] REV-CX · Review"],
+                                    ["agent", "rename", "w1:pD", "review-d"], ["agent", "rename", "w1:pC", "review-c"]])
+        # Simulate a retry after the first two renames succeeded.
+        responses[("workspace", "list")]["result"]["workspaces"][0]["label"] = "Project"
+        responses[("tab", "list")]["result"]["tabs"][1]["label"] = "T2-Research"
+        retry = apply_roster_manifest(manifest, runner=FakeRunner(responses), herdr_bin="herdr")
+        self.assertEqual([arg[3:] for arg in retry["planned_commands"]], commands[2:])
+
+    def test_quick_set_scope_drift_and_duplicate_code_fail_before_writes(self):
+        snap = self.snapshot()
+        with self.assertRaisesRegex(RosterError, "target Herdr session"):
+            quick_set_manifest(snap, {"inside_herdr": True, "socket_path": "/elsewhere", "pane_id": "w1:pD"}, None)
+        with self.assertRaisesRegex(RosterError, "recognize this agent"):
+            self.make_manifest(snap, agent=["w1:p3=reviewer"])
+        duplicate = self.make_manifest(snap, workspace="Project", agent=["w1:pD=reviewer", "w1:pB=reviewer"])
+        drift = self.make_manifest(snap, workspace="Project", agent=["w1:p1=reviewer"])
+        responses = sample_responses()
+        responses[("pane", "list")]["result"]["panes"][0]["agent_session"] = {"kind": "id", "value": "new-sid"}
+        for manifest, error in ((duplicate, "AGENT_NAME_IN_USE"), (drift, "NATIVE_SESSION_MISMATCH")):
+            runner = FakeRunner(responses)
+            with self.assertRaises(RosterError) as ctx:
+                apply_roster_manifest(manifest, runner=runner)
+            self.assertEqual(ctx.exception.code, error)
+            self.assertFalse(any("rename" in call for call in runner.calls))
+
     def test_spatial_codes_cover_quad_and_seven_pane_stata_grid(self):
         quad = derive_spatial_codes(
             {"x": 0, "y": 0, "width": 297, "height": 128},
@@ -211,6 +287,9 @@ class HerdrRosterTests(unittest.TestCase):
         )
 
     def test_wrapper_magpie_agy_and_caller_env_detection(self):
+        for argv in (["cat", "codex-report.txt"], ["cat", "mg", "cx", "station"], ["cat", "claude"]):
+            info = {"foreground_processes": [{"name": "cat", "argv0": "cat", "argv": argv}]}
+            self.assertIsNone(infer_process_kind(info)["inferred_kind"])
         mg_cc = infer_process_kind(
             {
                 "foreground_processes": [
@@ -338,6 +417,48 @@ class HerdrRosterTests(unittest.TestCase):
         clean_prompt = "────\n❯ \n────\n  [Opus 5.5] | 上下文 12%"
         res2 = inspect_pane_compose_draft(clean_prompt)
         self.assertFalse(res2["draft_present"])
+
+    def test_ultracode_upper_border_requires_complete_frame(self):
+        upper = "──────── ultracode ─"
+        lower = "─" * len(upper)
+        for prompt, bottom, footer, expected in (
+            ("❯", lower, "", "empty"),
+            ("❯ hello", lower, "", "draft"),
+            ("❯\ncontinuation", lower, "", "draft"),
+            ("❯", lower[:-1], "", "unknown"),
+            ("❯", upper, "", "unknown"),
+            ("❯", lower, "unrecognised dialog", "unknown"),
+        ):
+            with self.subTest(prompt=prompt, bottom=bottom, footer=footer):
+                screen = "\n".join((upper, prompt, bottom, footer))
+                self.assertEqual(inspect_pane_compose_draft(screen)["compose_state"], expected)
+
+    def test_ultracode_multiline_footer_from_claude_visible_screen(self):
+        # c4-multiagent/w1:pC, 2026-12-01. Replace repository and task text.
+        upper = "─" * 166 + " ultracode ─"
+        lower = "─" * len(upper)
+        footer = ("  [Opus 5.5] │ tasks/review git:(review/topic* ↑13) │ ⏱️  1243h 28m\n"
+                  "  上下文 ██░░░░░░░░ 15%\n"
+                  "  2 CLAUDE.md | 2 规则 | 8 MCPs | 7 钩子\n"
+                  "  ✓ Bash ×18 | ✓ Read ×1 | ✓ Write ×1\n"
+                  "  ✓ general-purpose: Review file (<1s)\n"
+                  "  ✓ general-purpose: Check file (<1s)\n"
+                  "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent")
+        screen = "\n".join((upper, "❯", lower, footer))
+        for candidate, expected in (
+            (screen, "empty"),
+            (screen.replace("❯", "❯ pending input"), "draft"),
+            (screen.replace("❯", "❯\n  ✓ general-purpose: Typed input (<1s)"), "draft"),
+            (screen.replace("❯", "›"), "unknown"),
+            (screen.replace(upper, lower), "unknown"),
+            (screen.replace("  2 CLAUDE.md", "  Allow command?\n  2 CLAUDE.md"), "unknown"),
+            (screen.splitlines()[:-1], "unknown"),
+            (screen + "\n  1. Yes", "unknown"),
+        ):
+            if isinstance(candidate, list):
+                candidate = "\n".join(candidate)
+            with self.subTest(expected=expected, candidate=candidate):
+                self.assertEqual(inspect_pane_compose_draft(candidate)["compose_state"], expected)
 
 
 if __name__ == "__main__":
