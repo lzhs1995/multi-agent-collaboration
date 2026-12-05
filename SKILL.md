@@ -45,3 +45,12 @@ These helpers send nothing, enroll nothing and do not make check-and-send atomic
 
 For task-driven expansion, session reuse and returning idle owned panels, read
 [team capacity and panel lifecycle](references/team-capacity-and-panel-lifecycle.md).
+
+## Deterministic Orchestrator Plane (mac-orch v0.6.0)
+
+Use `~/.local/bin/mac-orch` (`scripts/mac_orch.py`) when a multi-file engineering or empirical workflow needs physical Git worktree isolation, collision-free ports, shared runtime resource queuing (`stata-workbench:17485`, `rstudio-clauder:default`, `word-zotero`), and deterministic `gate_cmd` merge gates without burning LLM tokens on coordinator chatter:
+
+- **Single-turn `<50 line` tightly coupled edits**: do them directly in the active session; do not spawn an orchestrated run.
+- **Multi-slice parallel implementation or shared runtime resources**: generate or inspect a spec (`mac-orch init-spec --output run.json`), launch isolated slices (`mac-orch up --spec run.json`), and let `MergeQueue` rebase, run `gate_cmd`, and fast-forward serially (`mac-orch merge --run <run_id>`).
+- **Human & agent observability / lock control**: run `mac-orch status` (or live `mac-orch top`), inspect/manage shared resource leases via `mac-orch locks` / `mac-orch unlock <ticket_or_resource>`, halt a runaway slice via `mac-orch interrupt --run <run_id> --slice <slice_id>`, or inspect exact rollback steps via `mac-orch rollback-info`.
+- Existing in-flight tasks keep their registered controllers, original attempts, and receipts unchanged.
