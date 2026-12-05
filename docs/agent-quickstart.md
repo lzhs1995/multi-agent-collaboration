@@ -3,7 +3,7 @@
 Read this checkout's [SKILL.md](../SKILL.md) before acting. The [README](../README.md) describes the published version and [繁中介紹](../README.zh-TW.md) provides the same onboarding in Traditional Chinese.
 
 1. Identify the user's task, original controller and existing context-bearing participants. A moved pane does not change ownership.
-2. Inspect the environment and current transport. This `main` release provides macOS cmux integration; the Herdr lane is linked from the README.
+2. Inspect the environment and current transport. This `main` release provides the inner Herdr workflow and macOS cmux delivery; the README lists the published versions.
 3. Assign independent outputs and one writer for each shared file. Record the input version, allowed changes and acceptance criteria.
 4. Use the documented delivery contract. Preserve drafts and reconcile uncertain original input; do not reset or replace a participant for convenience.
 5. Review actual evidence, accept the bounded result, release owned resources and record unresolved work.

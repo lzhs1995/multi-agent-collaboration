@@ -25,11 +25,11 @@ This repository provides collaboration rules, task records and local helpers. Ag
 
 ## Demo
 
-<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="Handoffs with evidence" width="400"></a> <a href="https://youtu.be/TQ26dOofnvs"><img src="https://i.ytimg.com/vi/TQ26dOofnvs/maxresdefault.jpg" alt="Six offline transport tests" width="400"></a>
-<br><sub>Handoffs with evidence (0:30) · Six offline transport tests (3:03) · English / 繁體中文 captions · synthetic fixtures</sub>
+<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="Handoffs with evidence" width="400"></a>
+<br><sub>English / 繁體中文 captions · synthetic fixtures</sub>
 
-- [Quick overview (30 seconds)](https://youtu.be/wdnxgLSzQDc)
-- [Walkthrough (3:03)](https://youtu.be/TQ26dOofnvs)
+- [Handoffs with evidence (0:30)](https://youtu.be/wdnxgLSzQDc)
+- [Six offline transport tests (3:03)](https://youtu.be/TQ26dOofnvs)
 
 Six offline tests of the actual transport code with synthetic terminal and transcript fixtures. These examples cover sending and receiving, not a live two-agent handoff or the later reading, reporting and acceptance stages. Both videos are silent and edited, with burned-in Traditional Chinese and English captions.
 
@@ -51,7 +51,7 @@ Recorded on **2026-12-05** from the GitHub repository:
 
 | Reference | Identity | What it is |
 |---|---|---|
-| `main` | `f7c8a84` (2026-12-05), tag `v0.5.2` | Default branch. Includes the Herdr integration merged in [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110), [#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111) and [#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115): Herdr within a terminal, cmux across terminals and chapter-team coordination |
+| `v0.5.2` | `f7c8a84` (2026-12-05) | Code on the default branch `main` when this page was written. Includes the Herdr integration merged in [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110), [#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111) and [#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115): Herdr within a terminal, cmux across terminals and chapter-team coordination |
 | Latest GitHub Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0), `7409ebf` (2026-11-27) | Herdr and cmux collaboration. Tags `v0.5.1` and `v0.5.2` have no GitHub Release of their own |
 | Transport version | `VERSION` = `0.4.79` | Kept on the v0.5 line on purpose; see the top of [CHANGELOG.md](CHANGELOG.md) |
 | Earlier cmux line | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79), `d1f7848` | macOS cmux transport before the Herdr integration |
@@ -71,7 +71,7 @@ python3 scripts/manage_install.py install
 python3 scripts/mac_harness.py --help
 ```
 
-Record the full `git rev-parse HEAD` output with the task. New tasks pin the reviewed commit `f7c8a84a63b11112dd7cdf9896001a86f767711f` shown above. To reproduce the earlier cmux line instead, check out `d1f78482909fe9828b854e42e66651b932449156` (0.4.79). Existing tasks keep their original controller; do not upgrade an active controller implicitly.
+Record the full `git rev-parse HEAD` output with the task. New tasks pin the reviewed commit `f7c8a84a63b11112dd7cdf9896001a86f767711f` shown above. The README in that checkout predates this page. To reproduce the earlier cmux line instead, check out `d1f78482909fe9828b854e42e66651b932449156` (0.4.79). Existing tasks keep their original controller; do not upgrade an active controller implicitly.
 
 `install` defaults to a dry run. Read [SKILL.md](SKILL.md), confirm the existing executor and inspect the proposed changes. When you intend to install:
 
@@ -86,7 +86,7 @@ For the first assignment, tell the supervisor the goal, designated existing exec
 
 ## Other agents and platforms
 
-Any agent able to read Markdown can start at [AGENTS.md](AGENTS.md) and follow the contract manually. [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md) are thin navigation files. Their presence does not prove a client automatically loaded them. The package provides an inner Herdr workflow and protected cmux delivery for supported Codex and Claude Code sessions on macOS. CI covers offline tests on Linux. This release does not provide Windows/tmux/ACP transport or certify every CLI agent. See [agent quickstart](docs/agent-quickstart.md).
+Any agent able to read Markdown can start at [AGENTS.md](AGENTS.md) and follow the contract manually. [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md) are thin navigation files. Their presence does not prove a client automatically loaded them. The package provides an inner Herdr workflow and protected cmux delivery for supported Codex and Claude Code sessions on macOS. CI runs the offline tests on Ubuntu and macOS; Linux supports offline tests only. This release does not provide Windows/tmux/ACP transport or certify every CLI agent. See [agent quickstart](docs/agent-quickstart.md).
 
 ## Verify and maintain
 
@@ -97,6 +97,13 @@ python3 scripts/test_all.py
 Tests use isolated files and mocked terminals. They do not send live prompts. Test success, notification receipt, body reading, business acceptance and resource release are different facts.
 
 [Operational history](docs/MAINTENANCE-NOTES.md) · [Delivery contract](references/verified-compose-delivery.md) · [Lessons](references/lessons.md) · [Security](SECURITY.md)
+
+## Related projects
+
+- [cross-device-remote](https://github.com/lzhs1995/cross-device-remote): runs authorized work on a Windows PC from a Mac agent and brings back verified results.
+- [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public): verified Baidu Netdisk transfers and bounded local disk maintenance.
+- [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit): synthetic recovery checks and bounded diagnostics for agent runtimes.
+- [ccc](https://github.com/lzhs1995/ccc): continues stalled Codex or Claude Code sessions in the same terminal.
 
 ## Public data and license
 

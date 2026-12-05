@@ -27,8 +27,11 @@
 
 ## 示範
 
-<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="交接要有證據" width="400"></a> <a href="https://youtu.be/TQ26dOofnvs"><img src="https://i.ytimg.com/vi/TQ26dOofnvs/maxresdefault.jpg" alt="六項離線傳輸測試" width="400"></a>
-<br><sub>交接要有證據（0:30）· 六項離線傳輸測試（3:03）· English / 繁體中文字幕 · 合成夾具</sub>
+<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="交接要有證據" width="400"></a>
+<br><sub>English / 繁體中文字幕 · 合成夾具</sub>
+
+- [交接要有證據（0:30）](https://youtu.be/wdnxgLSzQDc)
+- [六項離線傳輸測試（3:03）](https://youtu.be/TQ26dOofnvs)
 
 以合成終端與轉錄夾具測試實際傳輸程式的六個案例；涵蓋送出與收件，未拍攝真實雙代理交接或後續讀取、回報、驗收階段。兩支影片皆為無聲剪輯版，附繁中／英文燒錄字幕。
 
@@ -50,7 +53,7 @@
 
 | 參照 | 身分 | 內容 |
 |---|---|---|
-| `main` | `f7c8a84`（2026-12-05），tag `v0.5.2` | 預設分支。已含 [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110)、[#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)、[#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115) 合入的 Herdr 整合：Herdr 終端內協作、cmux 跨終端協調與章節團隊 |
+| `v0.5.2` | `f7c8a84`（2026-12-05） | 撰寫本頁時預設分支 `main` 的程式碼。已含 [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110)、[#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)、[#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115) 合入的 Herdr 整合：Herdr 終端內協作、cmux 跨終端協調與章節團隊 |
 | GitHub 最新 Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0)，`7409ebf`（2026-11-27） | Herdr 與 cmux 協作。tag `v0.5.1`、`v0.5.2` 沒有各自的 GitHub Release |
 | 傳輸版本 | `VERSION` = `0.4.79` | v0.5 線刻意保留，見 [CHANGELOG.md](CHANGELOG.md) 開頭 |
 | 先前的 cmux 線 | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79)，`d1f7848` | Herdr 整合之前的 macOS cmux 通訊 |
@@ -70,7 +73,7 @@ python3 scripts/manage_install.py install
 python3 scripts/mac_harness.py --help
 ```
 
-將 `git rev-parse HEAD` 的完整結果記入任務。新任務固定使用上面已審過的完整提交 `f7c8a84a63b11112dd7cdf9896001a86f767711f`。要改為復現先前的 cmux 線，請檢出 `d1f78482909fe9828b854e42e66651b932449156`（0.4.79）。既有任務沿用原控制器；不要暗中升級執行中的控制器。
+將 `git rev-parse HEAD` 的完整結果記入任務。新任務固定使用上面已審過的完整提交 `f7c8a84a63b11112dd7cdf9896001a86f767711f`；該檢出中的 README 早於本頁。要改為復現先前的 cmux 線，請檢出 `d1f78482909fe9828b854e42e66651b932449156`（0.4.79）。既有任務沿用原控制器；不要暗中升級執行中的控制器。
 
 `install` 預設為預演。先讀 [SKILL.md](SKILL.md)，確認原執行者與預計修改；確定要安裝時執行：
 
@@ -85,7 +88,7 @@ python3 scripts/manage_install.py doctor
 
 ## 其他 Agent 與平台
 
-能讀 Markdown 的 Agent 可從 [AGENTS.md](AGENTS.md) 開始手動遵循契約。[CLAUDE.md](CLAUDE.md) 與 [GEMINI.md](GEMINI.md) 僅轉接入口；檔案存在不代表所有客戶端自動載入。套件為 macOS 上受支援的 Codex 與 Claude Code 會話提供 Herdr 內層工作流程與受保護的 cmux 投遞；CI 在 Linux 上執行離線測試。此版沒有 Windows／tmux／ACP 通訊實作，也未認證所有 Agent。詳見 [Agent 入門](docs/agent-quickstart.md)。
+能讀 Markdown 的 Agent 可從 [AGENTS.md](AGENTS.md) 開始手動遵循契約。[CLAUDE.md](CLAUDE.md) 與 [GEMINI.md](GEMINI.md) 僅轉接入口；檔案存在不代表所有客戶端自動載入。套件為 macOS 上受支援的 Codex 與 Claude Code 會話提供 Herdr 內層工作流程與受保護的 cmux 投遞；CI 在 Ubuntu 與 macOS 上執行離線測試；Linux 僅支援離線測試。此版沒有 Windows／tmux／ACP 通訊實作，也未認證所有 Agent。詳見 [Agent 入門](docs/agent-quickstart.md)。
 
 ## 驗證與維護
 
@@ -96,6 +99,13 @@ python3 scripts/test_all.py
 測試使用隔離檔案及模擬終端，不發送真實提示。測試成功、通知送達、正文讀取、業務驗收與資源歸還須分別記錄。
 
 [維護歷史](docs/MAINTENANCE-NOTES.md) · [交付契約](references/verified-compose-delivery.md) · [經驗](references/lessons.md) · [安全說明](SECURITY.md)
+
+## 相關專案
+
+- [cross-device-remote](https://github.com/lzhs1995/cross-device-remote)：讓 Mac 上的 agent 在 Windows 電腦執行已授權工作並取回經校驗的結果。
+- [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
+- [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit)：Agent 執行環境的合成恢復檢查與有界診斷。
+- [ccc](https://github.com/lzhs1995/ccc)：在同一個終端機裡接續停下的 Codex 或 Claude Code 工作階段。
 
 ## 公開資料與授權
 
