@@ -1,8 +1,23 @@
-<p align="center"><img src="assets/logo.svg" alt="Multi-Agent Collaboration — bounded work and shared evidence" width="900"></p>
+<div align="center">
+
+<img src="assets/logo.svg" alt="Multi-Agent Collaboration — bounded work and shared evidence" width="720">
 
 # Multi-Agent Collaboration
 
-[繁體中文](README.zh-TW.md) · [Agent quickstart](docs/agent-quickstart.md) · [Skill contract](SKILL.md) · [Version history](CHANGELOG.md)
+**Rules and local tools for running existing Codex and Claude Code sessions as a team, keeping sent, received, produced and accepted work as separate, checkable facts.**
+
+[![Offline Checks](https://github.com/lzhs1995/multi-agent-collaboration/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/multi-agent-collaboration/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![Live transport: macOS](https://img.shields.io/badge/live_transport-macOS-555)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
+
+English · [繁體中文](README.zh-TW.md)
+
+[Watch the demo](#demo) · [Versions](#published-versions-and-transports) · [Start](#start-with-an-inspection) · [Verify](#verify-and-maintain)
+
+</div>
+
+[Agent quickstart](docs/agent-quickstart.md) · [Skill contract](SKILL.md) · [Version history](CHANGELOG.md)
 
 Coordinate existing Codex and Claude Code sessions with bounded assignments, traceable handoffs and independent review. Keep each agent's context and distinguish sending a task, receiving it, producing a result and accepting that result.
 
@@ -10,16 +25,13 @@ This repository provides collaboration rules, task records and local helpers. Ag
 
 ## Demo
 
-- [Quick overview (30 seconds)](https://youtu.be/wdnxgLSzQDc)
-- [Walkthrough (3:03)](https://youtu.be/TQ26dOofnvs)
+<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="Handoffs with evidence" width="400"></a>
+<br><sub>English / 繁體中文 captions · synthetic fixtures</sub>
 
-Six offline tests of the actual transport code with synthetic terminal and transcript fixtures. These examples cover sending and receiving, not a live two-agent handoff or the later reading, reporting and acceptance stages.
+- [Handoffs with evidence (0:30)](https://youtu.be/wdnxgLSzQDc)
+- [Six offline transport tests (3:03)](https://youtu.be/TQ26dOofnvs)
 
-Silent, edited videos with burned-in Traditional Chinese and English captions.
-
-以合成終端與轉錄夾具測試實際傳輸程式的六個案例；涵蓋送出與收件，未拍攝真實雙代理交接或後續讀取、回報、驗收階段。
-
-無聲剪輯版，附繁中／英文燒錄字幕。
+Six offline tests of the actual transport code with synthetic terminal and transcript fixtures. These examples cover sending and receiving, not a live two-agent handoff or the later reading, reporting and acceptance stages. Both videos are silent and edited, with burned-in Traditional Chinese and English captions.
 
 ## Choose the right layer
 
@@ -35,26 +47,31 @@ The supervisor owns scope and acceptance. Executors own separate deliverables. U
 
 ## Published versions and transports
 
-| Version lane | What it contains | How to use it |
-|---|---|---|
-| `main` / 0.4.79 | macOS cmux transport, Codex/Claude integration, evidence and recovery helpers | Use the commands below |
-| [Herdr development lane](https://github.com/lzhs1995/multi-agent-collaboration/tree/feature/nested-research-skills-s40-20261104) | Shared contract, Herdr within a terminal, cmux across terminals, chapter-team coordination | Read that branch's SKILL and its profile before starting a new task |
+Recorded on **2026-12-05** from the GitHub repository:
 
-The Herdr integration is not yet included in this default branch. Follow [PR #110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110) and [PR #111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111) for integration status. An existing task keeps its registered version, controller and original attempts even when its terminal moves.
+| Reference | Identity | What it is |
+|---|---|---|
+| `v0.5.2` | `f7c8a84` (2026-12-05) | Code on the default branch `main` when this page was written. Includes the Herdr integration merged in [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110), [#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111) and [#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115): Herdr within a terminal, cmux across terminals and chapter-team coordination |
+| Latest GitHub Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0), `7409ebf` (2026-11-27) | Herdr and cmux collaboration. Tags `v0.5.1` and `v0.5.2` have no GitHub Release of their own |
+| Transport version | `VERSION` = `0.4.79` | Kept on the v0.5 line on purpose; see the top of [CHANGELOG.md](CHANGELOG.md) |
+| Earlier cmux line | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79), `d1f7848` | macOS cmux transport before the Herdr integration |
+
+The Herdr development branch linked by earlier versions of this page has been merged through #111. An existing task keeps its registered version, controller and original attempts even when its terminal moves.
 
 ## Start with an inspection
 
-Live transport requires macOS, cmux, Python 3.10+ and existing CLI sessions. These commands clone and inspect the package; they do not send an agent a task or install hooks:
+On macOS, use Herdr for existing sessions in a Herdr team and cmux for independent terminal surfaces. The inspection commands below require Git and Python 3.10+. They clone and inspect the package; they do not send an agent a task or install hooks:
 
 ```sh
 git clone https://github.com/lzhs1995/multi-agent-collaboration.git
 cd multi-agent-collaboration
+git checkout --detach f7c8a84a63b11112dd7cdf9896001a86f767711f
 git rev-parse HEAD
 python3 scripts/manage_install.py install
 python3 scripts/mac_harness.py --help
 ```
 
-Record the full `git rev-parse HEAD` output with the task. For a reproducible runtime baseline, use `git checkout --detach d1f78482909fe9828b854e42e66651b932449156` (0.4.79; predates this documentation/fixture cleanup). Do not upgrade an active controller implicitly.
+Record the full `git rev-parse HEAD` output with the task. New tasks pin the reviewed commit `f7c8a84a63b11112dd7cdf9896001a86f767711f` shown above. The README in that checkout predates this page. To reproduce the earlier cmux line instead, check out `d1f78482909fe9828b854e42e66651b932449156` (0.4.79). Existing tasks keep their original controller; do not upgrade an active controller implicitly.
 
 `install` defaults to a dry run. Read [SKILL.md](SKILL.md), confirm the existing executor and inspect the proposed changes. When you intend to install:
 
@@ -69,7 +86,7 @@ For the first assignment, tell the supervisor the goal, designated existing exec
 
 ## Other agents and platforms
 
-Any agent able to read Markdown can start at [AGENTS.md](AGENTS.md) and follow the contract manually. [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md) are thin navigation files. Their presence does not prove a client automatically loaded them. Packaged live integration targets Codex/Claude on macOS cmux; Linux is an offline-test target. This release does not provide Windows/tmux/ACP transport or certify every CLI agent. See [agent quickstart](docs/agent-quickstart.md).
+Any agent able to read Markdown can start at [AGENTS.md](AGENTS.md) and follow the contract manually. [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md) are thin navigation files. Their presence does not prove a client automatically loaded them. The package provides an inner Herdr workflow and protected cmux delivery for supported Codex and Claude Code sessions on macOS. CI runs the offline tests on Ubuntu and macOS; Linux supports offline tests only. This release does not provide Windows/tmux/ACP transport or certify every CLI agent. See [agent quickstart](docs/agent-quickstart.md).
 
 ## Verify and maintain
 
@@ -80,6 +97,13 @@ python3 scripts/test_all.py
 Tests use isolated files and mocked terminals. They do not send live prompts. Test success, notification receipt, body reading, business acceptance and resource release are different facts.
 
 [Operational history](docs/MAINTENANCE-NOTES.md) · [Delivery contract](references/verified-compose-delivery.md) · [Lessons](references/lessons.md) · [Security](SECURITY.md)
+
+## Related projects
+
+- [cross-device-remote](https://github.com/lzhs1995/cross-device-remote): runs authorized work on a Windows PC from a Mac agent and brings back verified results.
+- [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public): verified Baidu Netdisk transfers and bounded local disk maintenance.
+- [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit): synthetic recovery checks and bounded diagnostics for agent runtimes.
+- [ccc](https://github.com/lzhs1995/ccc): continues stalled Codex or Claude Code sessions in the same terminal.
 
 ## Public data and license
 

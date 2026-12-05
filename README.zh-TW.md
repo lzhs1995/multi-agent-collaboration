@@ -1,12 +1,39 @@
-<p align="center"><img src="assets/logo.svg" alt="多 Agent 協作：有界分工、共享證據" width="900"></p>
+<div align="center">
+
+<img src="assets/logo.svg" alt="多 Agent 協作：有界分工、共享證據" width="720">
 
 # 多 Agent 協作
 
-[English](README.md) · [Agent 入門](docs/agent-quickstart.md) · [技能契約](SKILL.md) · [版本紀錄](CHANGELOG.md)
+**讓既有 Codex 與 Claude Code 會話組成團隊的規則與本機工具：已送出、已收到、已產出與已驗收分別記錄、分別可查。**
+
+[![Offline Checks](https://github.com/lzhs1995/multi-agent-collaboration/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/multi-agent-collaboration/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![Live transport: macOS](https://img.shields.io/badge/live_transport-macOS-555)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
+
+[English](README.md) · 繁體中文
+
+[觀看示範](#demo) · [版本](#版本與協作環境) · [先檢查](#先檢查再安裝) · [驗證](#驗證與維護)
+
+</div>
+
+[Agent 入門](docs/agent-quickstart.md) · [技能契約](SKILL.md) · [版本紀錄](CHANGELOG.md)
 
 讓既有 Codex 與 Claude Code 會話以明確分工、可追溯交接及獨立審查共同完成任務。保留各自上下文，分別記錄「已送出」「已收到」「已產出」與「已驗收」，避免把終端活動當成工作完成。
 
 本專案提供協作規則、任務紀錄與本機輔助程式。模型訂閱、憑證及終端應用需自行備妥。
+
+<a id="demo"></a>
+
+## 示範
+
+<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="交接要有證據" width="400"></a>
+<br><sub>English / 繁體中文字幕 · 合成夾具</sub>
+
+- [交接要有證據（0:30）](https://youtu.be/wdnxgLSzQDc)
+- [六項離線傳輸測試（3:03）](https://youtu.be/TQ26dOofnvs)
+
+以合成終端與轉錄夾具測試實際傳輸程式的六個案例；涵蓋送出與收件，未拍攝真實雙代理交接或後續讀取、回報、驗收階段。兩支影片皆為無聲剪輯版，附繁中／英文燒錄字幕。
 
 ## 三個專案如何配合
 
@@ -22,26 +49,31 @@
 
 ## 版本與協作環境
 
-| 分支 | 內容 | 使用方式 |
-|---|---|---|
-| `main`／0.4.79 | macOS cmux 通訊、Codex／Claude 整合與證據恢復工具 | 使用下列指令 |
-| [Herdr 開發分支](https://github.com/lzhs1995/multi-agent-collaboration/tree/feature/nested-research-skills-s40-20261104) | 共同契約、Herdr 終端內協作、cmux 跨終端協調與章節團隊 | 新任務先讀該分支的 SKILL 及對應 profile |
+以下依 GitHub 儲存庫記錄於 **2026-12-05**：
 
-Herdr 整合尚未納入預設分支；狀態見 [PR #110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110) 與 [PR #111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)。既有任務保留原版本、控制器及原嘗試；移動終端不會自動遷移任務。
+| 參照 | 身分 | 內容 |
+|---|---|---|
+| `v0.5.2` | `f7c8a84`（2026-12-05） | 撰寫本頁時預設分支 `main` 的程式碼。已含 [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110)、[#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)、[#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115) 合入的 Herdr 整合：Herdr 終端內協作、cmux 跨終端協調與章節團隊 |
+| GitHub 最新 Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0)，`7409ebf`（2026-11-27） | Herdr 與 cmux 協作。tag `v0.5.1`、`v0.5.2` 沒有各自的 GitHub Release |
+| 傳輸版本 | `VERSION` = `0.4.79` | v0.5 線刻意保留，見 [CHANGELOG.md](CHANGELOG.md) 開頭 |
+| 先前的 cmux 線 | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79)，`d1f7848` | Herdr 整合之前的 macOS cmux 通訊 |
+
+本頁先前連結的 Herdr 開發分支已經由 #111 合入。既有任務保留原版本、控制器及原嘗試；移動終端不會自動遷移任務。
 
 ## 先檢查，再安裝
 
-原生通訊需要 macOS、cmux、Python 3.10+ 與已存在的 CLI 會話。以下步驟只下載並檢查套件，不派發任務、不安裝 hook：
+在 macOS 上，Herdr 團隊內的既有會話使用 Herdr，獨立的終端 surface 使用 cmux。以下檢查命令需要 Git 與 Python 3.10+，只下載並檢查套件，不派發任務、不安裝 hook：
 
 ```sh
 git clone https://github.com/lzhs1995/multi-agent-collaboration.git
 cd multi-agent-collaboration
+git checkout --detach f7c8a84a63b11112dd7cdf9896001a86f767711f
 git rev-parse HEAD
 python3 scripts/manage_install.py install
 python3 scripts/mac_harness.py --help
 ```
 
-將 `git rev-parse HEAD` 的完整結果記入任務。要復現固定執行基線，可執行 `git checkout --detach d1f78482909fe9828b854e42e66651b932449156`（0.4.79，早於本次文件與測試資料清理）；不要暗中升級執行中的控制器。
+將 `git rev-parse HEAD` 的完整結果記入任務。新任務固定使用上面已審過的完整提交 `f7c8a84a63b11112dd7cdf9896001a86f767711f`；該檢出中的 README 早於本頁。要改為復現先前的 cmux 線，請檢出 `d1f78482909fe9828b854e42e66651b932449156`（0.4.79）。既有任務沿用原控制器；不要暗中升級執行中的控制器。
 
 `install` 預設為預演。先讀 [SKILL.md](SKILL.md)，確認原執行者與預計修改；確定要安裝時執行：
 
@@ -56,7 +88,7 @@ python3 scripts/manage_install.py doctor
 
 ## 其他 Agent 與平台
 
-能讀 Markdown 的 Agent 可從 [AGENTS.md](AGENTS.md) 開始手動遵循契約。[CLAUDE.md](CLAUDE.md) 與 [GEMINI.md](GEMINI.md) 僅轉接入口；檔案存在不代表所有客戶端自動載入。現成原生整合以 macOS cmux 上的 Codex／Claude 為主；Linux 用於離線測試。此版沒有 Windows／tmux／ACP 通訊實作，也未認證所有 Agent。詳見 [Agent 入門](docs/agent-quickstart.md)。
+能讀 Markdown 的 Agent 可從 [AGENTS.md](AGENTS.md) 開始手動遵循契約。[CLAUDE.md](CLAUDE.md) 與 [GEMINI.md](GEMINI.md) 僅轉接入口；檔案存在不代表所有客戶端自動載入。套件為 macOS 上受支援的 Codex 與 Claude Code 會話提供 Herdr 內層工作流程與受保護的 cmux 投遞；CI 在 Ubuntu 與 macOS 上執行離線測試；Linux 僅支援離線測試。此版沒有 Windows／tmux／ACP 通訊實作，也未認證所有 Agent。詳見 [Agent 入門](docs/agent-quickstart.md)。
 
 ## 驗證與維護
 
@@ -67,6 +99,13 @@ python3 scripts/test_all.py
 測試使用隔離檔案及模擬終端，不發送真實提示。測試成功、通知送達、正文讀取、業務驗收與資源歸還須分別記錄。
 
 [維護歷史](docs/MAINTENANCE-NOTES.md) · [交付契約](references/verified-compose-delivery.md) · [經驗](references/lessons.md) · [安全說明](SECURITY.md)
+
+## 相關專案
+
+- [cross-device-remote](https://github.com/lzhs1995/cross-device-remote)：讓 Mac 上的 agent 在 Windows 電腦執行已授權工作並取回經校驗的結果。
+- [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
+- [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit)：Agent 執行環境的合成恢復檢查與有界診斷。
+- [ccc](https://github.com/lzhs1995/ccc)：在同一個終端機裡接續停下的 Codex 或 Claude Code 工作階段。
 
 ## 公開資料與授權
 
