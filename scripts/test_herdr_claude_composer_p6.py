@@ -94,6 +94,51 @@ class ClaudeP6ComposerTest(unittest.TestCase):
             with self.subTest(expected=expected, candidate=candidate):
                 self.assertEqual(expected, inspect_pane_compose_draft(candidate)["compose_state"])
 
+    def test_short_reply_with_historical_submitted_prompt_above_border(self):
+        cursor = "\x1b[0m\x1b[38;2;153;153;153m❯\xa0\x1b[0m\x1b[7m \x1b[0m"
+        border = "─" * 119
+        screen = "\n".join((
+            "\x1b[48;2;55;55;55m❯ 任务中断了么？如果是就请继续\x1b[0m",
+            "",
+            "✻ 504 cooldown probe incomplete · Retrying in 6s · attempt 5/10",
+            "",
+            border,
+            cursor,
+            border,
+            "  [Opus 5.5] │ tasks/review git:(ops/topic* ↑13) │ ⏱️  93h 56m",
+            "  上下文 ░░░░░░░░░░ 0%",
+            "  1 CLAUDE.md | 5 MCPs | 7 钩子",
+            "  ✓ Bash ×18 | ✓ Read ×2",
+            "  ✓ agent: Check results (<1s)",
+            "  ⏵⏵ bypass permissions on · 1 shell · ← 1 agent",
+        ))
+        self.assertEqual("empty", inspect_pane_compose_draft(screen)["compose_state"])
+        self.assertEqual("draft", inspect_pane_compose_draft(screen.replace(cursor, "❯ draft"))["compose_state"])
+
+    def test_agy_bounded_composer_empty_draft_and_history(self):
+        border = "─" * 119
+        hist_border = "─" * 60
+        footer = "Gemini 4 Carbon (Medium) · acct · 周配额 41% · 5h 66% · 上下文 4.4%"
+        post_turn = "\n".join((
+            hist_border,
+            "\x1b[0m\x1b[1m> 隔离测试，只回复 OK。\x1b[0m",
+            "",
+            "▸ Thought for 9s, 226 tokens",
+            "",
+            "  OK",
+            "",
+            border,
+            ">",
+            border,
+            footer,
+        ))
+        self.assertEqual("empty", inspect_pane_compose_draft(post_turn)["compose_state"])
+        self.assertEqual("draft", inspect_pane_compose_draft(post_turn.replace("\n>\n", "\n> P6B-AGY-DRAFT\n"))["compose_state"])
+        self.assertEqual("draft", inspect_pane_compose_draft(post_turn.replace("\n>\n", "\n>\nsecond line\n"))["compose_state"])
+        self.assertEqual("unknown", inspect_pane_compose_draft(post_turn.replace("\n>\n", "\n>  \n"))["compose_state"])
+        signing_in = "Welcome to the Antigravity CLI.\n ⣯  Signing in...\n" + footer
+        self.assertEqual("unknown", inspect_pane_compose_draft(signing_in)["compose_state"])
+
 
 if __name__ == "__main__":
     unittest.main()

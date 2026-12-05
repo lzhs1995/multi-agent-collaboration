@@ -40,19 +40,22 @@ KNOWN_AGENT_BINS = {
 }
 PROFILE_JSON_RE = re.compile(r"/profiles/([A-Za-z0-9._-]+)\.json$")
 PROMPT_LINE_RE = re.compile(r"^\s*(?:❯|›)\s*(.*)$")
+AGY_PROMPT_RE = re.compile(r"^>(?: (.*))?$")
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;:]*m")
 COMPOSE_BORDER_RE = re.compile(r"^─{4,}$")
 CLAUDE_ULTRACODE_BORDER = re.compile(r"─{8,} ultracode ─")
 CLAUDE_EMPTY_CURSOR_RE = re.compile(r"(?:\x1b\[0m\x1b\[38;2;153;153;153m)?❯\xa0\x1b\[0m\x1b\[7m \x1b\[0m")
+AGY_EMPTY_PROMPT_RE = re.compile(r"^>(?:\x1b\[0m)?(?: ?\x1b\[7m \x1b\[0m)?$")
+AGY_FOOTER_RE = re.compile(r"(?:Gemini|Claude|GPT) [^\n│|]+ · [^\n│|]* · 周配额 [^\n]+")
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
 CLAUDE_FOOTER_RE = re.compile(
     r"  \[Opus (?:[0-9]+\.[0-9]+|5 \(1M context\))\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\)"
     r"(?P<timer> │ ⏱️? +(?:[0-9]+h )?[0-9]+m)?\n"
     r"  上下文 [█░]{10} (?:100|[0-9]{1,2})%\n"
     r"  [0-9]+ CLAUDE\.md \| (?:[0-9]+ 规则 \| )?[0-9]+ MCPs \| [0-9]+ 钩子\n"
-    r"(?P<tools>  (?P<running>◐ Bash: [\w./~+-]+ \| )?✓ [A-Za-z]+ ×[0-9]+(?: \| ✓ [A-Za-z]+ ×[0-9]+)*\n"
+    r"(?P<tools>  (?P<running>◐ Bash: [^\n|]+ \| )?✓ [A-Za-z]+ ×[0-9]+(?: \| ✓ [A-Za-z]+ ×[0-9]+)*\n"
     r"(?:  ✓ (?:general-purpose|agent): [^\n│|]+ \(<1s\)\n)*)?"
-    r"  ⏵⏵ bypass permissions on \(shift\+tab to cycle\) · ← 1 agent"
+    r"  ⏵⏵ bypass permissions on(?: \(shift\+tab to cycle\))?(?: · [0-9]+ shells?)?(?: · ← [0-9]+ agents?)?"
 )
 
 
@@ -128,6 +131,7 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     # Unhandled terminal controls can move/hide text; do not guess.
     if any(ord(c) < 32 and c not in "\n\t" for c in clean):
         return result("unknown", "UNSUPPORTED_TERMINAL_CONTROL")
+    raw_lines = screen_text.replace("\r\n", "\n").splitlines()[-18:]
     lines = clean.splitlines()[-18:]
     codex = [i for i, line in enumerate(lines) if CODEX_PROMPT_RE.fullmatch(line)]
     if codex and not any(line.lstrip().startswith("❯") for line in lines[codex[-1]:]):
@@ -138,35 +142,63 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
         # check its lower border, other prompts and footer.
         if not (lines[index].startswith("›") and index > 0
                 and COMPOSE_BORDER_RE.fullmatch(lines[index - 1].rstrip())):
-            return result(*inspect_codex_composer(screen_text.splitlines()[-18:], lines, index))
-    prompts = [(i, PROMPT_LINE_RE.match(line)) for i, line in enumerate(lines)]
+            return result(*inspect_codex_composer(raw_lines, lines, index))
+    borders = [i for i, line in enumerate(lines)
+               if COMPOSE_BORDER_RE.fullmatch(line.rstrip())
+               or CLAUDE_ULTRACODE_BORDER.fullmatch(line.rstrip())]
+    if len(borders) < 2:
+        prompts_all = [(i, PROMPT_LINE_RE.match(line)) for i, line in enumerate(lines)]
+        prompts_all = [(i, match) for i, match in prompts_all if match is not None]
+        if len(prompts_all) != 1:
+            return result("unknown", "PROMPT_MISSING_OR_AMBIGUOUS")
+        return result("unknown", "COMPOSER_BOUNDS_MISSING_OR_AMBIGUOUS")
+    first, last = borders[-2], borders[-1]
+    history_markers = [
+        i for i in range(first)
+        if i in borders[:-2]
+        or PROMPT_LINE_RE.match(lines[i]) is not None
+        or AGY_PROMPT_RE.match(lines[i]) is not None
+    ]
+    if history_markers:
+        last_hist = history_markers[-1]
+        if not any(lines[j].strip() for j in range(last_hist + 1, first)):
+            return result("unknown", "COMPOSER_BOUNDS_MISSING_OR_AMBIGUOUS")
+    upper, lower = lines[first].rstrip(), lines[last].rstrip()
+    if not COMPOSE_BORDER_RE.fullmatch(lower) or len(upper) != len(lower):
+        return result("unknown", "COMPOSER_BOUNDS_MISSING")
+    footer = lines[last + 1:]
+    footer_text = "\n".join(footer).rstrip()
+    prompts = [(i, PROMPT_LINE_RE.match(lines[i])) for i in range(first + 1, last)]
     prompts = [(i, match) for i, match in prompts if match is not None]
+    if not prompts and COMPOSE_BORDER_RE.fullmatch(upper) and AGY_FOOTER_RE.fullmatch(footer_text):
+        agy_prompts = [(i, AGY_PROMPT_RE.match(lines[i])) for i in range(first + 1, last)]
+        agy_prompts = [(i, match) for i, match in agy_prompts if match is not None]
+        if len(agy_prompts) != 1:
+            return result("unknown", "PROMPT_MISSING_OR_AMBIGUOUS")
+        index, match = agy_prompts[0]
+        if (match.group(1) or "").strip():
+            return result("draft", "NONEMPTY_PROMPT")
+        contents = [lines[i].strip() for i in range(first + 1, last) if i != index]
+        if any(contents):
+            return result("draft", "MULTILINE_COMPOSER_CONTENT")
+        if contents or not AGY_EMPTY_PROMPT_RE.fullmatch(raw_lines[index]):
+            return result("unknown", "MULTILINE_OR_STALE_COMPOSER")
+        return result("empty", "VISIBLE_EMPTY_BOUNDED_COMPOSER")
     if len(prompts) != 1:
         return result("unknown", "PROMPT_MISSING_OR_AMBIGUOUS")
     index, match = prompts[0]
     if match.group(1).strip():
         # Placeholder hints cannot be distinguished reliably from typed text.
         return result("draft", "NONEMPTY_PROMPT")
-    borders = [i for i, line in enumerate(lines)
-               if COMPOSE_BORDER_RE.fullmatch(line.rstrip())
-               or CLAUDE_ULTRACODE_BORDER.fullmatch(line.rstrip())]
-    if len(borders) != 2:
-        return result("unknown", "COMPOSER_BOUNDS_MISSING_OR_AMBIGUOUS")
-    first, last = borders
-    upper, lower = lines[first].rstrip(), lines[last].rstrip()
-    if (not first < index < last or not COMPOSE_BORDER_RE.fullmatch(lower)
-            or len(upper) != len(lower)):
-        return result("unknown", "COMPOSER_BOUNDS_MISSING")
     contents = [line.strip() for i, line in enumerate(lines[first + 1:last], first + 1)
                 if i != index]
     if any(contents):
         return result("draft", "MULTILINE_COMPOSER_CONTENT")
-    footer = lines[last + 1:]
     simple_footer = all(not line.strip() or MODEL_STATUS_RE.fullmatch(line) for line in footer)
-    status = CLAUDE_FOOTER_RE.fullmatch("\n".join(footer).rstrip())
+    status = CLAUDE_FOOTER_RE.fullmatch(footer_text)
     # The active empty cursor is a single inverse-video space. Requiring the
     # full raw row also distinguishes a blank that a user typed next to it.
-    empty_cursor = CLAUDE_EMPTY_CURSOR_RE.fullmatch(screen_text.splitlines()[-18:][index])
+    empty_cursor = CLAUDE_EMPTY_CURSOR_RE.fullmatch(raw_lines[index])
     timed_activity = status and status["timer"] and (
         status["running"] or (status["tools"] and CLAUDE_ULTRACODE_BORDER.fullmatch(upper))
     )
