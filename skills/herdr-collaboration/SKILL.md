@@ -109,3 +109,13 @@ identity, source truth, locks or completion checks.
 
 For inward task allocation, reuse and normal closure of finished owned panes, read
 [team capacity and panel lifecycle](../../references/team-capacity-and-panel-lifecycle.md).
+
+## Deterministic Orchestrator Plane (mac-orch v0.6.0)
+
+Keep single-turn `<50 line` edits in the current pane, and use direct `herdr agent prompt` (after `herdr-roster audit` and `herdr-compose-check`) for lightweight bounded questions or `blind-peer` reviews among existing context-bearing peers.
+
+Switch to `~/.local/bin/mac-orch` (`scripts/mac_orch.py`) when parallel slices edit overlapping repositories or contend for `stata-workbench:17485`, `rstudio-clauder:default`, `word-zotero`, or local ports:
+
+- `mac-orch status` / `mac-orch top`: single-screen host disk floor (`40 GB` `statvfs`), Magpie station status, resource lock queue, and active slice stages.
+- `mac-orch locks` / `mac-orch reap` / `mac-orch unlock <ticket_or_resource>`: inspect `WAITING`/`ACTIVE` leases, reclaim dead-holder stale tickets, and wake queued panes without polling loops.
+- `mac-orch init-spec --output run.json` and `mac-orch up --spec run.json`: isolate each slice in its own worktree + port + `PreToolUse` `writable_paths` boundary, enforce `gate_cmd` exit `0`, and merge serially via `mac-orch merge --run <run_id>`. Existing registered tasks retain their original controller and receipts.
