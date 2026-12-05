@@ -60,17 +60,18 @@ The Herdr development branch linked by earlier versions of this page has been me
 
 ## Start with an inspection
 
-Live transport requires macOS, cmux, Python 3.10+ and existing CLI sessions. These commands clone and inspect the package; they do not send an agent a task or install hooks:
+On macOS, use Herdr for existing sessions in a Herdr team and cmux for independent terminal surfaces. The inspection commands below require Git and Python 3.10+. They clone and inspect the package; they do not send an agent a task or install hooks:
 
 ```sh
 git clone https://github.com/lzhs1995/multi-agent-collaboration.git
 cd multi-agent-collaboration
+git checkout --detach f7c8a84a63b11112dd7cdf9896001a86f767711f
 git rev-parse HEAD
 python3 scripts/manage_install.py install
 python3 scripts/mac_harness.py --help
 ```
 
-Record the full `git rev-parse HEAD` output with the task. For a reproducible runtime baseline, use `git checkout --detach d1f78482909fe9828b854e42e66651b932449156` (0.4.79; predates this documentation/fixture cleanup). Do not upgrade an active controller implicitly.
+Record the full `git rev-parse HEAD` output with the task. New tasks pin the reviewed commit `f7c8a84a63b11112dd7cdf9896001a86f767711f` shown above. To reproduce the earlier cmux line instead, check out `d1f78482909fe9828b854e42e66651b932449156` (0.4.79). Existing tasks keep their original controller; do not upgrade an active controller implicitly.
 
 `install` defaults to a dry run. Read [SKILL.md](SKILL.md), confirm the existing executor and inspect the proposed changes. When you intend to install:
 
@@ -85,7 +86,7 @@ For the first assignment, tell the supervisor the goal, designated existing exec
 
 ## Other agents and platforms
 
-Any agent able to read Markdown can start at [AGENTS.md](AGENTS.md) and follow the contract manually. [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md) are thin navigation files. Their presence does not prove a client automatically loaded them. Packaged live integration targets Codex/Claude on macOS cmux; Linux is an offline-test target. This release does not provide Windows/tmux/ACP transport or certify every CLI agent. See [agent quickstart](docs/agent-quickstart.md).
+Any agent able to read Markdown can start at [AGENTS.md](AGENTS.md) and follow the contract manually. [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md) are thin navigation files. Their presence does not prove a client automatically loaded them. The package provides an inner Herdr workflow and protected cmux delivery for supported Codex and Claude Code sessions on macOS. CI covers offline tests on Linux. This release does not provide Windows/tmux/ACP transport or certify every CLI agent. See [agent quickstart](docs/agent-quickstart.md).
 
 ## Verify and maintain
 

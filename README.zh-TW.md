@@ -59,17 +59,18 @@
 
 ## 先檢查，再安裝
 
-原生通訊需要 macOS、cmux、Python 3.10+ 與已存在的 CLI 會話。以下步驟只下載並檢查套件，不派發任務、不安裝 hook：
+在 macOS 上，Herdr 團隊內的既有會話使用 Herdr，獨立的終端 surface 使用 cmux。以下檢查命令需要 Git 與 Python 3.10+，只下載並檢查套件，不派發任務、不安裝 hook：
 
 ```sh
 git clone https://github.com/lzhs1995/multi-agent-collaboration.git
 cd multi-agent-collaboration
+git checkout --detach f7c8a84a63b11112dd7cdf9896001a86f767711f
 git rev-parse HEAD
 python3 scripts/manage_install.py install
 python3 scripts/mac_harness.py --help
 ```
 
-將 `git rev-parse HEAD` 的完整結果記入任務。要復現固定執行基線，可執行 `git checkout --detach d1f78482909fe9828b854e42e66651b932449156`（0.4.79，早於本次文件與測試資料清理）；不要暗中升級執行中的控制器。
+將 `git rev-parse HEAD` 的完整結果記入任務。新任務固定使用上面已審過的完整提交 `f7c8a84a63b11112dd7cdf9896001a86f767711f`。要改為復現先前的 cmux 線，請檢出 `d1f78482909fe9828b854e42e66651b932449156`（0.4.79）。既有任務沿用原控制器；不要暗中升級執行中的控制器。
 
 `install` 預設為預演。先讀 [SKILL.md](SKILL.md)，確認原執行者與預計修改；確定要安裝時執行：
 
@@ -84,7 +85,7 @@ python3 scripts/manage_install.py doctor
 
 ## 其他 Agent 與平台
 
-能讀 Markdown 的 Agent 可從 [AGENTS.md](AGENTS.md) 開始手動遵循契約。[CLAUDE.md](CLAUDE.md) 與 [GEMINI.md](GEMINI.md) 僅轉接入口；檔案存在不代表所有客戶端自動載入。現成原生整合以 macOS cmux 上的 Codex／Claude 為主；Linux 用於離線測試。此版沒有 Windows／tmux／ACP 通訊實作，也未認證所有 Agent。詳見 [Agent 入門](docs/agent-quickstart.md)。
+能讀 Markdown 的 Agent 可從 [AGENTS.md](AGENTS.md) 開始手動遵循契約。[CLAUDE.md](CLAUDE.md) 與 [GEMINI.md](GEMINI.md) 僅轉接入口；檔案存在不代表所有客戶端自動載入。套件為 macOS 上受支援的 Codex 與 Claude Code 會話提供 Herdr 內層工作流程與受保護的 cmux 投遞；CI 在 Linux 上執行離線測試。此版沒有 Windows／tmux／ACP 通訊實作，也未認證所有 Agent。詳見 [Agent 入門](docs/agent-quickstart.md)。
 
 ## 驗證與維護
 
