@@ -19,6 +19,9 @@ import uuid
 _EXECUTION_LOADED_CODE = sys._getframe().f_code
 __execution_pin__ = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
+DEFAULT_HERDR_BIN = "/opt/homebrew/bin/herdr"
+DEFAULT_ROSTER_BIN = "/Users/lzhs/.local/bin/herdr-roster"
+
 
 class ResourceBusy(RuntimeError):
     pass
@@ -51,6 +54,210 @@ def group_alive(pgid):
         return True
 
 
+def pid_alive(pid):
+    if pid is None:
+        return False
+    try:
+        val = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if val <= 0:
+        return False
+    try:
+        os.kill(val, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _load_resource_adapters():
+    mod = sys.modules.get("orch.resource_adapters")
+    if mod is not None:
+        return mod
+    adapter_path = Path(__file__).resolve().parent / "orch" / "resource_adapters.py"
+    if adapter_path.is_file():
+        spec = importlib.util.spec_from_file_location("orch.resource_adapters", adapter_path)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            sys.modules["orch.resource_adapters"] = module
+            try:
+                spec.loader.exec_module(module)
+                return module
+            except BaseException:
+                sys.modules.pop("orch.resource_adapters", None)
+                raise
+    return None
+
+
+def _coerce_uuid(raw, fallback_seed):
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return str(uuid.UUID(raw.strip()))
+        except ValueError:
+            return str(uuid.uuid5(uuid.NAMESPACE_OID, raw.strip()))
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, str(fallback_seed)))
+
+
+def _probe_herdr_pane_state(herdr_bin, herdr_session, pane_id, *, runner=subprocess.run):
+    """Read-only Herdr pane state lookup returning one of: working, idle, missing, unknown."""
+    if not herdr_session or not pane_id:
+        return {"pane_state": "unknown", "reason": "NO_HERDR_COORDINATES"}
+    binary = herdr_bin or DEFAULT_HERDR_BIN
+    try:
+        proc = runner(
+            [binary, "--session", herdr_session, "pane", "list"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"pane_state": "unknown", "reason": f"HERDR_UNAVAILABLE:{exc}"}
+    if proc.returncode != 0:
+        stderr_low = (proc.stderr or "").lower()
+        if "not running" in stderr_low or "no such" in stderr_low or "not found" in stderr_low:
+            return {"pane_state": "missing", "reason": "HERDR_SESSION_NOT_RUNNING"}
+        return {"pane_state": "unknown", "reason": f"HERDR_PANE_LIST_EXIT_{proc.returncode}"}
+    try:
+        payload = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"pane_state": "unknown", "reason": "HERDR_JSON_INVALID"}
+    panes = ((payload.get("result") or {}).get("panes")) if isinstance(payload, dict) else None
+    if not isinstance(panes, list):
+        panes = payload.get("panes") if isinstance(payload, dict) else None
+    if not isinstance(panes, list):
+        return {"pane_state": "unknown", "reason": "HERDR_PANES_SCHEMA_UNKNOWN"}
+    for pane in panes:
+        if isinstance(pane, dict) and pane.get("pane_id") == pane_id:
+            status = str(pane.get("agent_status") or pane.get("status") or "idle").strip().lower()
+            if status in {"working", "running", "busy", "thinking"}:
+                return {"pane_state": "working", "raw_status": status, "reason": "PANE_WORKING"}
+            return {"pane_state": status or "idle", "raw_status": status, "reason": "PANE_NOT_WORKING"}
+    return {"pane_state": "missing", "reason": "PANE_NOT_FOUND_IN_SESSION"}
+
+
+def _default_herdr_wake(
+    ticket,
+    *,
+    herdr_bin=DEFAULT_HERDR_BIN,
+    roster_bin=DEFAULT_ROSTER_BIN,
+    runner=subprocess.run,
+):
+    """Deterministically wake a newly promoted Herdr agent only if composer draft is empty."""
+    prompt_msg = (
+        f"[LEASE_GRANTED:{ticket['resource']} TICKET:{ticket['id']} TOKEN:{ticket['token']}] "
+        "Shared resource is now assigned to you; resume your queued step."
+    )
+    herdr_session = (ticket.get("herdr_session") or "").strip()
+    pane_id = (ticket.get("pane_id") or "").strip()
+    agent_name = (ticket.get("agent_name") or "").strip()
+    target = agent_name or pane_id
+    if not herdr_session or not target:
+        return {
+            "woken": False,
+            "deferred": False,
+            "reason": "NO_HERDR_TARGET_RECORDED",
+            "prompt": prompt_msg,
+        }
+
+    check_pane = pane_id or target
+    roster_cmd = None
+    if roster_bin and (os.path.sep not in str(roster_bin) or (Path(roster_bin).exists() and os.access(roster_bin, os.X_OK))):
+        roster_cmd = [str(roster_bin)]
+    else:
+        sibling_roster = Path(__file__).resolve().with_name("herdr_roster.py")
+        if sibling_roster.is_file():
+            roster_cmd = [sys.executable, "-B", str(sibling_roster)]
+        elif roster_bin:
+            roster_cmd = [str(roster_bin)]
+
+    compose_state = "unknown"
+    if roster_cmd is not None:
+        try:
+            draft_proc = runner(
+                [*roster_cmd, "check-draft", "--session", herdr_session, "--pane", check_pane],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            raw_out = (draft_proc.stdout or "").strip()
+            if raw_out.startswith("{"):
+                try:
+                    parsed = json.loads(raw_out)
+                    compose_state = str(parsed.get("compose_state") or "unknown").strip().lower()
+                except json.JSONDecodeError:
+                    compose_state = "unknown"
+            elif raw_out.lower() in {"empty", "draft", "unknown"}:
+                compose_state = raw_out.lower()
+            elif draft_proc.returncode == 0:
+                compose_state = "empty"
+            elif draft_proc.returncode == 2:
+                compose_state = "draft"
+            else:
+                compose_state = "unknown"
+            if draft_proc.returncode != 0 and compose_state == "empty":
+                compose_state = "draft" if draft_proc.returncode == 2 else "unknown"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {
+                "woken": False,
+                "deferred": True,
+                "compose_state": "unknown",
+                "reason": f"CHECK_DRAFT_FAILED:{exc}",
+                "session": herdr_session,
+                "pane_id": check_pane,
+                "target": target,
+                "prompt": prompt_msg,
+            }
+
+    if compose_state != "empty":
+        return {
+            "woken": False,
+            "deferred": True,
+            "compose_state": compose_state,
+            "reason": f"COMPOSER_NOT_EMPTY:{compose_state}",
+            "session": herdr_session,
+            "pane_id": check_pane,
+            "target": target,
+            "prompt": prompt_msg,
+        }
+
+    try:
+        wake_proc = runner(
+            [str(herdr_bin or DEFAULT_HERDR_BIN), "--session", herdr_session, "agent", "prompt", target, prompt_msg],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "woken": False,
+            "deferred": True,
+            "compose_state": "empty",
+            "reason": f"HERDR_PROMPT_EXEC_ERROR:{exc}",
+            "session": herdr_session,
+            "pane_id": check_pane,
+            "target": target,
+            "prompt": prompt_msg,
+        }
+
+    ok = wake_proc.returncode == 0
+    return {
+        "woken": ok,
+        "deferred": not ok,
+        "compose_state": "empty",
+        "reason": "LEASE_GRANTED_PROMPT_SENT" if ok else f"HERDR_PROMPT_EXIT_{wake_proc.returncode}",
+        "returncode": wake_proc.returncode,
+        "session": herdr_session,
+        "pane_id": check_pane,
+        "target": target,
+        "prompt": prompt_msg,
+    }
+
+
 class Broker:
     def __init__(self, root=None):
         self.root = Path(root or os.environ.get("MULTI_AGENT_RESOURCE_ROOT", Path.home() / ".local/state/multi-agent-collaboration/resources"))
@@ -58,6 +265,10 @@ class Broker:
         self.db = sqlite3.connect(self.root / "queue.sqlite3", timeout=10, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
+        preexisting_tickets = (
+            self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tickets'").fetchone()
+            is not None
+        )
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS resources(name TEXT PRIMARY KEY, external_locks TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
@@ -72,6 +283,24 @@ class Broker:
         ticket_columns = {r[1] for r in self.db.execute("PRAGMA table_info(tickets)")}
         if "invocations" not in ticket_columns:
             self.db.execute("ALTER TABLE tickets ADD COLUMN invocations INTEGER NOT NULL DEFAULT 0")
+        if not preexisting_tickets:
+            self._ensure_orchestrator_columns()
+
+    def _ensure_orchestrator_columns(self):
+        """Idempotently migrate optional v0.6.0 lease/reaper columns onto ``tickets``."""
+        ticket_columns = {r[1] for r in self.db.execute("PRAGMA table_info(tickets)")}
+        for col_name, col_ddl in (
+            ("herdr_session", "TEXT DEFAULT ''"),
+            ("pane_id", "TEXT DEFAULT ''"),
+            ("agent_name", "TEXT DEFAULT ''"),
+            ("holder_pid", "INTEGER DEFAULT NULL"),
+            ("heartbeat_at", "REAL DEFAULT NULL"),
+            ("ttl_seconds", "REAL DEFAULT 900.0"),
+            ("reclaimed_reason", "TEXT DEFAULT NULL"),
+            ("released_at", "REAL DEFAULT NULL"),
+        ):
+            if col_name not in ticket_columns:
+                self.db.execute(f"ALTER TABLE tickets ADD COLUMN {col_name} {col_ddl}")
 
     @staticmethod
     def _execution_module():
@@ -204,6 +433,54 @@ class Broker:
         for path in json.loads(row["external_locks"]):
             with os_lock(path):
                 pass
+
+    def _external_free_nonblocking(self, resource):
+        """Read-only non-raising check of external OS locks without creating missing dirs."""
+        row = self.db.execute("SELECT * FROM resources WHERE name=?", (resource,)).fetchone()
+        if not row:
+            return False, "RESOURCE_NOT_CONFIGURED"
+        for raw_path in json.loads(row["external_locks"]):
+            p = Path(raw_path)
+            if not p.exists():
+                continue
+            try:
+                with p.open("a+b") as f:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return False, f"OS_LOCK_BUSY:{p}"
+                    finally:
+                        try:
+                            fcntl.flock(f, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+            except OSError as exc:
+                return False, f"OS_LOCK_ERROR:{exc}"
+        broker_lock = self.lock_path(resource)
+        if broker_lock.exists():
+            try:
+                with broker_lock.open("a+b") as f:
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        return False, f"BROKER_LOCK_BUSY:{broker_lock}"
+                    finally:
+                        try:
+                            fcntl.flock(f, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+            except OSError as exc:
+                return False, f"BROKER_LOCK_ERROR:{exc}"
+        return True, "OS_LOCKS_FREE"
+
+    def _restricted_word_blocking(self):
+        if not self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='word_restricted_tickets'"
+        ).fetchone():
+            return None
+        return self.db.execute(
+            "SELECT id,status FROM word_restricted_tickets WHERE status IN ('ACTIVE','PENDING') LIMIT 1"
+        ).fetchone()
 
     def request(self, resource, task_id, workspace_uuid, surface_uuid, *, word_transaction=None):
         if not task_id.strip():
@@ -411,10 +688,891 @@ class Broker:
     def status(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM tickets ORDER BY requested")]
 
+    # ------------------------------------------------------------------
+    # v0.6.0 Deterministic Orchestrator Lease, Reaper & Auto-Wakeup APIs
+    # ------------------------------------------------------------------
+
+    def _adapter_registry(self, adapter_registry=None):
+        if adapter_registry is not None:
+            return adapter_registry
+        adapters = _load_resource_adapters()
+        if adapters is None:
+            return None
+        word_lock_path = None
+        row = self.db.execute("SELECT external_locks FROM resources WHERE name='word-zotero'").fetchone()
+        if row:
+            locks = json.loads(row["external_locks"])
+            if locks:
+                word_lock_path = locks[0]
+        return adapters.ResourceAdapterRegistry(word_lock_path=word_lock_path)
+
+    def register_standard_resources(
+        self,
+        *,
+        word_lock_path=None,
+        stata_port=17485,
+        rstudio_session="default",
+        extra_ports=(),
+    ):
+        """Idempotently register Stata, RStudio, Word/Zotero, PowerPoint, and optional TCP ports."""
+        self._ensure_orchestrator_columns()
+        adapters = _load_resource_adapters()
+        if adapters is not None:
+            specs = adapters.default_resource_Specs(
+                broker_root=self.root,
+                word_lock_path=word_lock_path,
+                stata_port=stata_port,
+                rstudio_session=rstudio_session,
+            )
+        else:
+            default_word_lock = Path(word_lock_path).expanduser().resolve() if word_lock_path else (self.root / "word-automation.lock")
+            specs = [
+                {"name": f"stata-workbench:{int(stata_port)}", "external_locks": [], "release_requirements": {}},
+                {"name": f"rstudio-clauder:{rstudio_session}", "external_locks": [], "release_requirements": {}},
+                {"name": "word-zotero", "external_locks": [str(default_word_lock)],
+                 "release_requirements": {"documents": 0, "windows": 0, "modal": False,
+                                          "zotero_current_doc": False, "zotero_current_window": False, "pending": False}},
+                {"name": "powerpoint", "external_locks": [], "release_requirements": {}},
+            ]
+        for port in extra_ports:
+            specs.append({"name": f"tcp-port:{int(port)}", "external_locks": [], "release_requirements": {}})
+
+        registered = []
+        for spec in specs:
+            with self.transaction():
+                existing = self.db.execute("SELECT * FROM resources WHERE name=?", (spec["name"],)).fetchone()
+                if existing is None:
+                    paths = [str(Path(p).expanduser().resolve()) for p in spec.get("external_locks", ())]
+                    reqs = spec.get("release_requirements", {})
+                    self.db.execute(
+                        "INSERT INTO resources(name,external_locks,release_requirements) VALUES(?,?,?)",
+                        (spec["name"], json.dumps(paths), json.dumps(reqs)),
+                    )
+                    row = self.db.execute("SELECT * FROM resources WHERE name=?", (spec["name"],)).fetchone()
+                    registered.append({**dict(row), "already_present": False})
+                else:
+                    registered.append({**dict(existing), "already_present": True})
+        return registered
+
+    def _ensure_dynamic_resource_if_standard(self, resource):
+        if self.db.execute("SELECT 1 FROM resources WHERE name=?", (resource,)).fetchone():
+            return
+        if (
+            resource in {"word-zotero", "powerpoint"}
+            or resource.startswith("stata-workbench:")
+            or resource.startswith("rstudio-clauder:")
+            or resource.startswith("tcp-port:")
+        ):
+            if resource in {"word-zotero", "powerpoint", "stata-workbench:17485", "rstudio-clauder:default"}:
+                self.register_standard_resources()
+            else:
+                self.configure(resource, [], {})
+
+    def _queue_position_and_holder(self, resource, ticket_id, now_ts):
+        waiting_rows = self.db.execute(
+            "SELECT id FROM tickets WHERE resource=? AND status='WAITING' ORDER BY requested ASC, id ASC",
+            (resource,),
+        ).fetchall()
+        position = 0
+        for idx, wrow in enumerate(waiting_rows, start=1):
+            if wrow["id"] == ticket_id:
+                position = idx
+                break
+        active = self.db.execute(
+            "SELECT * FROM tickets WHERE resource=? AND status='ACTIVE' LIMIT 1",
+            (resource,),
+        ).fetchone()
+        if active is not None:
+            held_seconds = round(max(0.0, now_ts - float(active["requested"])), 3)
+            holder_task_id = active["task_id"]
+            holder_pane_id = active["pane_id"] or ""
+            holder = {
+                "ticket_id": active["id"],
+                "holder_task_id": holder_task_id,
+                "holder_pane_id": holder_pane_id,
+                "herdr_session": active["herdr_session"] or "",
+                "agent_name": active["agent_name"] or "",
+                "holder_pid": active["holder_pid"],
+                "held_seconds": held_seconds,
+            }
+        else:
+            restricted = self._restricted_word_blocking() if resource == "word-zotero" else None
+            if restricted is not None:
+                holder_task_id = f"restricted:{restricted['id']}"
+                holder_pane_id = ""
+                held_seconds = 0.0
+                holder = {
+                    "ticket_id": restricted["id"],
+                    "holder_task_id": holder_task_id,
+                    "holder_pane_id": "",
+                    "herdr_session": "",
+                    "agent_name": "",
+                    "holder_pid": None,
+                    "held_seconds": 0.0,
+                }
+            else:
+                holder_task_id = None
+                holder_pane_id = None
+                held_seconds = 0.0
+                holder = None
+        return position, holder_task_id, holder_pane_id, held_seconds, holder
+
+    def acquire_or_enqueue(
+        self,
+        task_id,
+        workspace_uuid="",
+        surface_uuid="",
+        resource="",
+        *,
+        herdr_session="",
+        pane_id="",
+        agent_name="",
+        holder_pid=None,
+        ttl_seconds=900.0,
+        now=None,
+    ):
+        """Grant ``ACTIVE`` immediately when free, or enqueue ``WAITING`` with queue position & 0 crash."""
+        self._ensure_orchestrator_columns()
+        if not str(task_id or "").strip():
+            raise ValueError("TASK_ID_REQUIRED")
+        if not str(resource or "").strip():
+            raise ValueError("RESOURCE_REQUIRED")
+        ttl = float(ttl_seconds if ttl_seconds is not None else 900.0)
+        if ttl <= 0:
+            raise ValueError("INVALID_LEASE_TTL")
+        ts = float(now if now is not None else time.time())
+        ws_uuid = _coerce_uuid(workspace_uuid, f"ws:{herdr_session}:{task_id}")
+        sf_uuid = _coerce_uuid(surface_uuid, f"sf:{herdr_session}:{pane_id or agent_name or task_id}")
+        pid_val = int(holder_pid) if holder_pid is not None else None
+
+        self._ensure_dynamic_resource_if_standard(resource)
+
+        with self.transaction():
+            if not self.db.execute("SELECT 1 FROM resources WHERE name=?", (resource,)).fetchone():
+                raise ValueError("RESOURCE_NOT_CONFIGURED")
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='resource_execution_bindings'").fetchone() and self.db.execute(
+                "SELECT 1 FROM resource_execution_bindings e JOIN tickets t ON t.id=e.ticket_id WHERE t.resource=? AND t.task_id=?",
+                (resource, task_id),
+            ).fetchone():
+                raise ResourceBusy("ENFORCED_TASK_CANNOT_DOWNGRADE")
+
+            existing = self.db.execute(
+                "SELECT * FROM tickets WHERE resource=? AND task_id=? AND workspace_uuid=? AND surface_uuid=? "
+                "AND status IN ('WAITING','ACTIVE') LIMIT 1",
+                (resource, task_id, ws_uuid, sf_uuid),
+            ).fetchone()
+            if existing is None and herdr_session and pane_id:
+                existing = self.db.execute(
+                    "SELECT * FROM tickets WHERE resource=? AND task_id=? AND herdr_session=? AND pane_id=? "
+                    "AND status IN ('WAITING','ACTIVE') LIMIT 1",
+                    (resource, task_id, herdr_session, pane_id),
+                ).fetchone()
+
+            if existing is not None and existing["status"] == "ACTIVE":
+                self.db.execute(
+                    "UPDATE tickets SET heartbeat_at=?, expires=?, holder_pid=COALESCE(?, holder_pid), ttl_seconds=? WHERE id=?",
+                    (ts, ts + ttl, pid_val, ttl, existing["id"]),
+                )
+                row = self.get(existing["id"])
+                return {
+                    **row,
+                    "granted": True,
+                    "queued": False,
+                    "position": 0,
+                    "holder_task_id": row["task_id"],
+                    "holder_pane_id": row["pane_id"] or "",
+                    "held_seconds": round(max(0.0, ts - float(row["requested"])), 3),
+                    "holder": None,
+                }
+
+            ticket_id = existing["id"] if existing is not None else str(uuid.uuid4())
+            if existing is None:
+                self.db.execute(
+                    "INSERT INTO tickets("
+                    "id,task_id,workspace_uuid,surface_uuid,resource,status,requested,"
+                    "herdr_session,pane_id,agent_name,holder_pid,ttl_seconds"
+                    ") VALUES(?,?,?,?,?,'WAITING',?,?,?,?,?,?)",
+                    (
+                        ticket_id,
+                        task_id,
+                        ws_uuid,
+                        sf_uuid,
+                        resource,
+                        ts,
+                        herdr_session or "",
+                        pane_id or "",
+                        agent_name or "",
+                        pid_val,
+                        ttl,
+                    ),
+                )
+            else:
+                self.db.execute(
+                    "UPDATE tickets SET herdr_session=COALESCE(NULLIF(?,''), herdr_session), "
+                    "pane_id=COALESCE(NULLIF(?,''), pane_id), agent_name=COALESCE(NULLIF(?,''), agent_name), "
+                    "holder_pid=COALESCE(?, holder_pid), ttl_seconds=? WHERE id=?",
+                    (herdr_session or "", pane_id or "", agent_name or "", pid_val, ttl, ticket_id),
+                )
+
+            active = self.db.execute(
+                "SELECT * FROM tickets WHERE resource=? AND status='ACTIVE' LIMIT 1",
+                (resource,),
+            ).fetchone()
+            restricted = self._restricted_word_blocking() if resource == "word-zotero" else None
+            first_waiting = self.db.execute(
+                "SELECT id FROM tickets WHERE resource=? AND status='WAITING' ORDER BY requested ASC, id ASC LIMIT 1",
+                (resource,),
+            ).fetchone()
+
+            can_try_grant = (
+                active is None
+                and restricted is None
+                and first_waiting is not None
+                and first_waiting["id"] == ticket_id
+            )
+            if can_try_grant:
+                try:
+                    with os_lock(self.lock_path(resource)):
+                        self._external_free(resource)
+                        token = str(uuid.uuid4())
+                        self.db.execute(
+                            "UPDATE tickets SET status='ACTIVE', token=?, expires=?, heartbeat_at=? WHERE id=?",
+                            (token, ts + ttl, ts, ticket_id),
+                        )
+                    granted_row = self.get(ticket_id)
+                    return {
+                        **granted_row,
+                        "granted": True,
+                        "queued": False,
+                        "position": 0,
+                        "holder_task_id": granted_row["task_id"],
+                        "holder_pane_id": granted_row["pane_id"] or "",
+                        "held_seconds": 0.0,
+                        "holder": None,
+                    }
+                except ResourceBusy:
+                    # External OS lock is actively held; remain cleanly queued as WAITING with 0 crash.
+                    pass
+
+            position, holder_task_id, holder_pane_id, held_seconds, holder = self._queue_position_and_holder(
+                resource, ticket_id, ts
+            )
+            queued_row = self.get(ticket_id)
+            return {
+                **queued_row,
+                "granted": False,
+                "queued": True,
+                "position": position,
+                "holder_task_id": holder_task_id,
+                "holder_pane_id": holder_pane_id,
+                "held_seconds": held_seconds,
+                "holder": holder,
+            }
+
+    def heartbeat(self, ticket_id, token=None, now=None):
+        """Refresh ``heartbeat_at`` (and extend ``expires`` when set) for an ``ACTIVE`` ticket."""
+        self._ensure_orchestrator_columns()
+        if self._bound(ticket_id):
+            raise ResourceBusy("ENFORCED_API_REQUIRED")
+        ts = float(now if now is not None else time.time())
+        with self.transaction():
+            row = self.get(ticket_id)
+            if row["status"] != "ACTIVE":
+                raise ResourceBusy("HEARTBEAT_REQUIRES_ACTIVE_TICKET")
+            if token is not None and row["token"] != token:
+                raise ResourceBusy("LEASE_OWNER_MISMATCH")
+            ttl = float(row.get("ttl_seconds") or 900.0)
+            new_expires = (ts + ttl) if row.get("expires") is not None else None
+            self.db.execute(
+                "UPDATE tickets SET heartbeat_at=?, expires=? WHERE id=?",
+                (ts, new_expires, ticket_id),
+            )
+            return self.get(ticket_id)
+
+    def cancel_ticket(self, ticket_id, reason="CANCELLED_BY_OPERATOR", *, now=None):
+        """Cancel an orphaned or unwanted ``WAITING`` ticket with audit metadata."""
+        self._ensure_orchestrator_columns()
+        if self._bound(ticket_id):
+            raise ResourceBusy("ENFORCED_API_REQUIRED")
+        ts = float(now if now is not None else time.time())
+        with self.transaction():
+            row = self.get(ticket_id)
+            if row["status"] != "WAITING":
+                raise ResourceBusy(f"CANCEL_REQUIRES_WAITING_TICKET:{row['status']}")
+            proof = {
+                "status": "CANCELLED",
+                "reason": str(reason or "CANCELLED_BY_OPERATOR"),
+                "cancelled_at": ts,
+            }
+            self.db.execute(
+                "UPDATE tickets SET status='CANCELLED', reclaimed_reason=?, released_at=?, release_proof=? WHERE id=?",
+                (proof["reason"], ts, json.dumps(proof, ensure_ascii=False), ticket_id),
+            )
+            return self.get(ticket_id)
+
+    def promote_next_waiting(
+        self,
+        resource,
+        *,
+        now=None,
+        wake_fn=None,
+        herdr_bin=DEFAULT_HERDR_BIN,
+        roster_bin=DEFAULT_ROSTER_BIN,
+        runner=subprocess.run,
+    ):
+        """Atomically promote the oldest live ``WAITING`` ticket to ``ACTIVE`` and wake its owner."""
+        self._ensure_orchestrator_columns()
+        ts = float(now if now is not None else time.time())
+        cancelled_orphans = []
+
+        while True:
+            with self.transaction():
+                active = self.db.execute(
+                    "SELECT id FROM tickets WHERE resource=? AND status='ACTIVE' LIMIT 1",
+                    (resource,),
+                ).fetchone()
+                if active is not None:
+                    return None
+                if resource == "word-zotero" and self._restricted_word_blocking() is not None:
+                    return None
+
+                candidate = self.db.execute(
+                    "SELECT * FROM tickets WHERE resource=? AND status='WAITING' ORDER BY requested ASC, id ASC LIMIT 1",
+                    (resource,),
+                ).fetchone()
+                if candidate is None:
+                    return None
+                cand = dict(candidate)
+                if self._bound(cand["id"]):
+                    # Enforced tickets require explicit grant_enforced by native caller.
+                    return None
+
+                target_dead_reason = None
+                if cand.get("holder_pid") is not None and not pid_alive(cand["holder_pid"]):
+                    target_dead_reason = f"WAITING_HOLDER_PID_DEAD:{cand['holder_pid']}"
+
+                if target_dead_reason is not None:
+                    proof = {
+                        "status": "CANCELLED",
+                        "reason": target_dead_reason,
+                        "cancelled_at": ts,
+                    }
+                    self.db.execute(
+                        "UPDATE tickets SET status='CANCELLED', reclaimed_reason=?, released_at=?, release_proof=? WHERE id=?",
+                        (target_dead_reason, ts, json.dumps(proof, ensure_ascii=False), cand["id"]),
+                    )
+                    cancelled_orphans.append(cand["id"])
+                    continue
+
+            # Check Herdr pane liveness outside SQLite write lock before promoting.
+            if cand.get("herdr_session") and cand.get("pane_id") and wake_fn is None:
+                pane_obs = _probe_herdr_pane_state(
+                    herdr_bin, cand["herdr_session"], cand["pane_id"], runner=runner
+                )
+                if pane_obs["pane_state"] == "missing" and pane_obs["reason"] == "PANE_NOT_FOUND_IN_SESSION":
+                    with self.transaction():
+                        recheck = self.db.execute("SELECT status FROM tickets WHERE id=?", (cand["id"],)).fetchone()
+                        if recheck and recheck["status"] == "WAITING":
+                            reason_str = f"WAITING_PANE_MISSING:{cand['herdr_session']}:{cand['pane_id']}"
+                            proof = {"status": "CANCELLED", "reason": reason_str, "cancelled_at": ts}
+                            self.db.execute(
+                                "UPDATE tickets SET status='CANCELLED', reclaimed_reason=?, released_at=?, release_proof=? WHERE id=?",
+                                (reason_str, ts, json.dumps(proof, ensure_ascii=False), cand["id"]),
+                            )
+                            cancelled_orphans.append(cand["id"])
+                            continue
+
+            promoted = None
+            with self.transaction():
+                active = self.db.execute(
+                    "SELECT id FROM tickets WHERE resource=? AND status='ACTIVE' LIMIT 1",
+                    (resource,),
+                ).fetchone()
+                if active is not None:
+                    return None
+                if resource == "word-zotero" and self._restricted_word_blocking() is not None:
+                    return None
+                head = self.db.execute(
+                    "SELECT * FROM tickets WHERE resource=? AND status='WAITING' ORDER BY requested ASC, id ASC LIMIT 1",
+                    (resource,),
+                ).fetchone()
+                if head is None:
+                    return None
+                if head["id"] != cand["id"]:
+                    continue
+                try:
+                    with os_lock(self.lock_path(resource)):
+                        self._external_free(resource)
+                        ttl = float(head["ttl_seconds"] or 900.0)
+                        token = str(uuid.uuid4())
+                        self.db.execute(
+                            "UPDATE tickets SET status='ACTIVE', token=?, expires=?, heartbeat_at=? WHERE id=?",
+                            (token, ts + ttl, ts, head["id"]),
+                        )
+                        promoted = self.get(head["id"])
+                except ResourceBusy:
+                    return None
+
+            if promoted is not None:
+                if wake_fn is not None:
+                    raw_wake = wake_fn(dict(promoted))
+                    if isinstance(raw_wake, dict):
+                        wake_info = raw_wake
+                    else:
+                        wake_info = {"woken": bool(raw_wake), "deferred": False, "result": raw_wake}
+                else:
+                    wake_info = _default_herdr_wake(
+                        promoted, herdr_bin=herdr_bin, roster_bin=roster_bin, runner=runner
+                    )
+                return {**promoted, "wakeup": wake_info, "cancelled_orphans": cancelled_orphans}
+
+    def release_and_wake(
+        self,
+        ticket_id,
+        *,
+        token=None,
+        release_proof="{}",
+        now=None,
+        wake_fn=None,
+        herdr_bin=DEFAULT_HERDR_BIN,
+        roster_bin=DEFAULT_ROSTER_BIN,
+        runner=subprocess.run,
+    ):
+        """Release an orchestrator ``ACTIVE`` lease and immediately promote + wake the next ``WAITING`` ticket."""
+        self._ensure_orchestrator_columns()
+        if self._bound(ticket_id):
+            raise ResourceBusy("ENFORCED_API_REQUIRED")
+        ts = float(now if now is not None else time.time())
+        if isinstance(release_proof, str):
+            parsed_proof = json.loads(release_proof) if release_proof.strip() else {}
+        elif isinstance(release_proof, dict):
+            parsed_proof = dict(release_proof)
+        else:
+            raise ValueError("INVALID_RELEASE_PROOF")
+
+        with self.transaction():
+            row = self.get(ticket_id)
+            if row["status"] != "ACTIVE":
+                raise ResourceBusy(f"TICKET_NOT_ACTIVE:{row['status']}")
+            if token is not None and row["token"] != token:
+                raise ResourceBusy("LEASE_OWNER_MISMATCH")
+            if group_alive(row.get("pgid")):
+                raise ResourceBusy("DRAIN_REQUIRED")
+            with os_lock(self.lock_path(row["resource"])):
+                self._external_free(row["resource"])
+                checked = {
+                    **parsed_proof,
+                    "external_locks_probed_and_released": True,
+                    "released_at": ts,
+                }
+                self.db.execute(
+                    "UPDATE tickets SET status='RELEASED', release_proof=?, released_at=? WHERE id=?",
+                    (json.dumps(checked, ensure_ascii=False), ts, ticket_id),
+                )
+            released_row = self.get(ticket_id)
+
+        promoted = self.promote_next_waiting(
+            released_row["resource"],
+            now=ts,
+            wake_fn=wake_fn,
+            herdr_bin=herdr_bin,
+            roster_bin=roster_bin,
+            runner=runner,
+        )
+        return {"released": released_row, "promoted": promoted}
+
+    def reclaim_stale_tickets(
+        self,
+        *,
+        now=None,
+        herdr_bin=DEFAULT_HERDR_BIN,
+        roster_bin=DEFAULT_ROSTER_BIN,
+        adapter_registry=None,
+        force_ticket_id=None,
+        promote_next=True,
+        wake_fn=None,
+        runner=subprocess.run,
+    ):
+        """Inspect ``ACTIVE`` tickets, reclaim dead-holder or TTL-stale leases safely, and wake queued waiters."""
+        self._ensure_orchestrator_columns()
+        ts = float(now if now is not None else time.time())
+        registry = self._adapter_registry(adapter_registry)
+        active_rows = [
+            dict(r)
+            for r in self.db.execute("SELECT * FROM tickets WHERE status='ACTIVE' ORDER BY requested ASC").fetchall()
+        ]
+        reclaimed = []
+        promoted = []
+        skipped = []
+
+        for row in active_rows:
+            tid = row["id"]
+            resource = row["resource"]
+            forced = force_ticket_id is not None and tid == force_ticket_id
+            if self._bound(tid) and not forced:
+                skipped.append({"ticket_id": tid, "resource": resource, "reason": "ENFORCED_TICKET_SKIPPED"})
+                continue
+
+            reclaim_reason = None
+            probe_report = None
+
+            if forced:
+                reclaim_reason = "FORCED_TICKET_RECLAIM"
+            elif row.get("holder_pid") is not None and not pid_alive(row["holder_pid"]):
+                ext_free, ext_reason = self._external_free_nonblocking(resource)
+                if ext_free:
+                    reclaim_reason = f"DEAD_HOLDER_PID:{row['holder_pid']}"
+                else:
+                    skipped.append({"ticket_id": tid, "resource": resource, "reason": ext_reason})
+                    continue
+            elif row.get("pgid") is not None and not group_alive(row["pgid"]):
+                ext_free, ext_reason = self._external_free_nonblocking(resource)
+                if ext_free:
+                    reclaim_reason = f"DEAD_HOLDER_PGID:{row['pgid']}"
+                else:
+                    skipped.append({"ticket_id": tid, "resource": resource, "reason": ext_reason})
+                    continue
+            else:
+                ttl = float(row["ttl_seconds"] if row.get("ttl_seconds") is not None else 900.0)
+                anchor = row["heartbeat_at"] if row.get("heartbeat_at") is not None else row["requested"]
+                elapsed = ts - float(anchor)
+                if elapsed <= ttl:
+                    skipped.append({"ticket_id": tid, "resource": resource, "reason": "WITHIN_TTL"})
+                    continue
+
+                if row.get("herdr_session") and row.get("pane_id"):
+                    pane_obs = _probe_herdr_pane_state(
+                        herdr_bin, row["herdr_session"], row["pane_id"], runner=runner
+                    )
+                    if pane_obs["pane_state"] == "working":
+                        skipped.append({"ticket_id": tid, "resource": resource, "reason": "HERDR_PANE_STILL_WORKING"})
+                        continue
+
+                ext_free, ext_reason = self._external_free_nonblocking(resource)
+                if not ext_free:
+                    skipped.append({"ticket_id": tid, "resource": resource, "reason": ext_reason})
+                    continue
+
+                if registry is not None:
+                    probe_report = registry.probe(resource)
+                    if not probe_report.get("safe_to_reclaim", False):
+                        skipped.append({
+                            "ticket_id": tid,
+                            "resource": resource,
+                            "reason": f"RUNTIME_ADAPTER_BUSY:{probe_report.get('reason')}",
+                            "probe": probe_report,
+                        })
+                        continue
+
+                is_legacy = (
+                    row.get("heartbeat_at") is None
+                    and row.get("holder_pid") is None
+                    and row.get("pgid") is None
+                )
+                reclaim_reason = (
+                    f"LEGACY_TTL_EXPIRED:{round(elapsed, 1)}s"
+                    if is_legacy
+                    else f"HEARTBEAT_TTL_EXPIRED:{round(elapsed, 1)}s"
+                )
+
+            if reclaim_reason is None:
+                continue
+
+            did_reclaim = False
+            with self.transaction():
+                current = self.db.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+                if current is not None and current["status"] == "ACTIVE":
+                    proof = {
+                        "status": "RECLAIMED_STALE",
+                        "reason": reclaim_reason,
+                        "reclaimed_at": ts,
+                        "forced": forced,
+                        "probe": probe_report,
+                    }
+                    self.db.execute(
+                        "UPDATE tickets SET status='RECLAIMED_STALE', reclaimed_reason=?, released_at=?, release_proof=? WHERE id=?",
+                        (reclaim_reason, ts, json.dumps(proof, ensure_ascii=False), tid),
+                    )
+                    reclaimed.append(self.get(tid))
+                    did_reclaim = True
+
+            if did_reclaim and promote_next:
+                next_active = self.promote_next_waiting(
+                    resource,
+                    now=ts,
+                    wake_fn=wake_fn,
+                    herdr_bin=herdr_bin,
+                    roster_bin=roster_bin,
+                    runner=runner,
+                )
+                if next_active is not None:
+                    promoted.append(next_active)
+
+        return {
+            "checked_at": ts,
+            "reclaimed": reclaimed,
+            "promoted": promoted,
+            "skipped": skipped,
+        }
+
+    def inspect_locks(self, *, now=None, adapter_registry=None):
+        """Return detailed per-resource lock and stale-candidate diagnostics."""
+        self._ensure_orchestrator_columns()
+        ts = float(now if now is not None else time.time())
+        registry = self._adapter_registry(adapter_registry)
+        resource_rows = [
+            dict(r) for r in self.db.execute("SELECT * FROM resources ORDER BY name ASC").fetchall()
+        ]
+        seen_names = {r["name"] for r in resource_rows}
+        for orphan in self.db.execute(
+            "SELECT DISTINCT resource FROM tickets WHERE status IN ('ACTIVE','WAITING') ORDER BY resource ASC"
+        ).fetchall():
+            if orphan["resource"] not in seen_names:
+                resource_rows.append({"name": orphan["resource"], "external_locks": "[]", "release_requirements": "{}"})
+
+        summaries = []
+        for res in resource_rows:
+            rname = res["name"]
+            ext_free, ext_reason = self._external_free_nonblocking(rname)
+            active_row = self.db.execute(
+                "SELECT * FROM tickets WHERE resource=? AND status='ACTIVE' LIMIT 1",
+                (rname,),
+            ).fetchone()
+            waiting_rows = [
+                dict(w)
+                for w in self.db.execute(
+                    "SELECT * FROM tickets WHERE resource=? AND status='WAITING' ORDER BY requested ASC, id ASC",
+                    (rname,),
+                ).fetchall()
+            ]
+            active_summary = None
+            stale_flag = False
+            stale_class = None
+
+            if active_row is not None:
+                ar = dict(active_row)
+                ttl = float(ar["ttl_seconds"] if ar.get("ttl_seconds") is not None else 900.0)
+                held_sec = round(max(0.0, ts - float(ar["requested"])), 3)
+                anchor = ar["heartbeat_at"] if ar.get("heartbeat_at") is not None else ar["requested"]
+                idle_sec = round(max(0.0, ts - float(anchor)), 3)
+                is_legacy = (
+                    ar.get("heartbeat_at") is None
+                    and ar.get("holder_pid") is None
+                    and ar.get("pgid") is None
+                )
+                if ar.get("holder_pid") is not None and not pid_alive(ar["holder_pid"]):
+                    stale_flag = True
+                    stale_class = "DEAD_PID_CANDIDATE"
+                elif ar.get("pgid") is not None and not group_alive(ar["pgid"]):
+                    stale_flag = True
+                    stale_class = "DEAD_PGID_CANDIDATE"
+                elif idle_sec > ttl and ext_free:
+                    probe_ok = True
+                    if registry is not None:
+                        probe_ok = bool(registry.probe(rname).get("safe_to_reclaim", False))
+                    if probe_ok:
+                        stale_flag = True
+                        stale_class = "LEGACY_STALE_CANDIDATE" if is_legacy else "TTL_STALE_CANDIDATE"
+
+                active_summary = {
+                    "id": ar["id"],
+                    "ticket_id": ar["id"],
+                    "task_id": ar["task_id"],
+                    "workspace_uuid": ar["workspace_uuid"],
+                    "surface_uuid": ar["surface_uuid"],
+                    "herdr_session": ar.get("herdr_session") or "",
+                    "pane_id": ar.get("pane_id") or "",
+                    "agent_name": ar.get("agent_name") or "",
+                    "holder_pid": ar.get("holder_pid"),
+                    "pgid": ar.get("pgid"),
+                    "requested": ar["requested"],
+                    "heartbeat_at": ar.get("heartbeat_at"),
+                    "expires": ar.get("expires"),
+                    "ttl_seconds": ttl,
+                    "held_seconds": held_sec,
+                    "idle_seconds": idle_sec,
+                    "is_legacy_ticket": is_legacy,
+                    "stale_candidate": stale_flag,
+                    "stale_classification": stale_class,
+                }
+
+            waiting_summaries = []
+            for idx, wr in enumerate(waiting_rows, start=1):
+                waited_sec = round(max(0.0, ts - float(wr["requested"])), 3)
+                w_legacy = (
+                    wr.get("heartbeat_at") is None
+                    and wr.get("holder_pid") is None
+                    and not (wr.get("herdr_session") or "")
+                    and not (wr.get("pane_id") or "")
+                )
+                w_ttl = float(wr["ttl_seconds"] if wr.get("ttl_seconds") is not None else 900.0)
+                waiting_summaries.append({
+                    "position": idx,
+                    "id": wr["id"],
+                    "ticket_id": wr["id"],
+                    "task_id": wr["task_id"],
+                    "workspace_uuid": wr["workspace_uuid"],
+                    "surface_uuid": wr["surface_uuid"],
+                    "herdr_session": wr.get("herdr_session") or "",
+                    "pane_id": wr.get("pane_id") or "",
+                    "agent_name": wr.get("agent_name") or "",
+                    "holder_pid": wr.get("holder_pid"),
+                    "requested": wr["requested"],
+                    "waited_seconds": waited_sec,
+                    "stale_candidate": bool(
+                        (wr.get("holder_pid") is not None and not pid_alive(wr["holder_pid"]))
+                        or (w_legacy and waited_sec > w_ttl)
+                    ),
+                })
+
+            summaries.append({
+                "resource": rname,
+                "external_locks": json.loads(res["external_locks"]),
+                "external_locks_free": ext_free,
+                "external_lock_status": ext_reason,
+                "active": active_summary,
+                "waiting_count": len(waiting_summaries),
+                "waiting": waiting_summaries,
+                "stale_candidate": stale_flag,
+                "stale_classification": stale_class,
+            })
+        return summaries
+
+    def list_locks_snapshot(self, now=None, *, adapter_registry=None):
+        """Return structured snapshot of all resources, active holders, and queue depths for ``mac-orch``."""
+        ts = float(now if now is not None else time.time())
+        items = self.inspect_locks(now=ts, adapter_registry=adapter_registry)
+        by_name = {item["resource"]: item for item in items}
+        active_count = sum(1 for item in items if item["active"] is not None)
+        waiting_count = sum(item["waiting_count"] for item in items)
+        stale_count = sum(1 for item in items if item["stale_candidate"])
+        return {
+            "timestamp": ts,
+            "root": str(self.root),
+            "active_count": active_count,
+            "waiting_count": waiting_count,
+            "stale_candidate_count": stale_count,
+            "resources": by_name,
+            "resource_list": items,
+        }
+
+    def unlock(
+        self,
+        ticket_or_resource,
+        reason="MANUAL_UNLOCK",
+        *,
+        promote_next=True,
+        force=False,
+        now=None,
+        wake_fn=None,
+        adapter_registry=None,
+        herdr_bin=DEFAULT_HERDR_BIN,
+        roster_bin=DEFAULT_ROSTER_BIN,
+        runner=subprocess.run,
+    ):
+        """Safely transition an ``ACTIVE`` ticket to ``RECLAIMED_STALE`` (or cancel ``WAITING``) and optionally promote next."""
+        self._ensure_orchestrator_columns()
+        ts = float(now if now is not None else time.time())
+        target_str = str(ticket_or_resource or "").strip()
+        if not target_str:
+            raise ValueError("TICKET_OR_RESOURCE_REQUIRED")
+
+        row = self.db.execute("SELECT * FROM tickets WHERE id=?", (target_str,)).fetchone()
+        if row is None:
+            row = self.db.execute(
+                "SELECT * FROM tickets WHERE resource=? AND status='ACTIVE' LIMIT 1",
+                (target_str,),
+            ).fetchone()
+        if row is None:
+            resource_exists = self.db.execute("SELECT 1 FROM resources WHERE name=?", (target_str,)).fetchone() is not None
+            promoted = (
+                self.promote_next_waiting(
+                    target_str, now=ts, wake_fn=wake_fn, herdr_bin=herdr_bin, roster_bin=roster_bin, runner=runner
+                )
+                if (promote_next and resource_exists)
+                else None
+            )
+            return {"unlocked": None, "promoted": promoted, "reason": "NO_ACTIVE_TICKET"}
+
+        ticket_dict = dict(row)
+        tid = ticket_dict["id"]
+        if self._bound(tid) and not force:
+            raise ResourceBusy("ENFORCED_TICKET_REQUIRES_FORCE")
+
+        if ticket_dict["status"] == "WAITING":
+            cancelled = self.cancel_ticket(tid, reason=reason, now=ts)
+            return {"unlocked": cancelled, "promoted": None, "reason": str(reason)}
+
+        if ticket_dict["status"] != "ACTIVE":
+            return {"unlocked": ticket_dict, "promoted": None, "reason": f"ALREADY_{ticket_dict['status']}"}
+
+        resource = ticket_dict["resource"]
+        probe_report = None
+        if not force:
+            ext_free, ext_reason = self._external_free_nonblocking(resource)
+            if not ext_free:
+                raise ResourceBusy(f"CANNOT_UNLOCK_OS_LOCK_BUSY:{ext_reason}")
+            registry = self._adapter_registry(adapter_registry)
+            if registry is not None:
+                probe_report = registry.probe(resource)
+                if not probe_report.get("safe_to_reclaim", False):
+                    raise ResourceBusy(f"CANNOT_UNLOCK_RUNTIME_BUSY:{probe_report.get('reason')}")
+
+        with self.transaction():
+            cur = self.db.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+            if cur is not None and cur["status"] == "ACTIVE":
+                proof = {
+                    "status": "RECLAIMED_STALE",
+                    "reason": str(reason or "MANUAL_UNLOCK"),
+                    "reclaimed_at": ts,
+                    "forced": bool(force),
+                    "probe": probe_report,
+                }
+                self.db.execute(
+                    "UPDATE tickets SET status='RECLAIMED_STALE', reclaimed_reason=?, released_at=?, release_proof=? WHERE id=?",
+                    (proof["reason"], ts, json.dumps(proof, ensure_ascii=False), tid),
+                )
+            unlocked_row = self.get(tid)
+
+        promoted = None
+        if promote_next:
+            promoted = self.promote_next_waiting(
+                resource,
+                now=ts,
+                wake_fn=wake_fn,
+                herdr_bin=herdr_bin,
+                roster_bin=roster_bin,
+                runner=runner,
+            )
+        return {"unlocked": unlocked_row, "promoted": promoted, "probe": probe_report}
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=["configure", "request", "grant", "status", "run", "release", "withdraw"])
+    p.add_argument(
+        "command",
+        choices=[
+            "configure",
+            "request",
+            "grant",
+            "status",
+            "run",
+            "release",
+            "withdraw",
+            "register-standard",
+            "acquire",
+            "acquire-or-enqueue",
+            "heartbeat",
+            "reclaim-stale",
+            "reap",
+            "inspect-locks",
+            "locks",
+            "unlock",
+            "cancel",
+            "release-and-wake",
+            "promote-next",
+        ],
+    )
     p.add_argument("--root")
     p.add_argument("--resource")
     p.add_argument("--external-lock", action="append", default=[])
@@ -424,6 +1582,15 @@ def main():
     p.add_argument("--ticket")
     p.add_argument("--token")
     p.add_argument("--ttl", type=int, default=600)
+    p.add_argument("--ttl-seconds", type=float, default=900.0)
+    p.add_argument("--herdr-session", default="")
+    p.add_argument("--pane-id", default="")
+    p.add_argument("--agent-name", default="")
+    p.add_argument("--holder-pid", type=int, default=None)
+    p.add_argument("--target", help="Ticket ID or resource name for unlock")
+    p.add_argument("--reason", default="MANUAL_UNLOCK")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--no-promote", action="store_true")
     p.add_argument("--proof")
     p.add_argument("--reconcile", action="store_true")
     p.add_argument("--word-transaction", help="Opt-in contract JSON for a new pure Word ticket only")
@@ -449,6 +1616,46 @@ def main():
             result = b.withdraw(args.ticket, args.task_id, args.workspace_uuid, args.surface_uuid)
         elif args.command == "run":
             result = b.run(args.ticket, args.token, argv[1:] if argv[:1] == ["--"] else argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        elif args.command == "register-standard":
+            result = b.register_standard_resources()
+        elif args.command in ("acquire", "acquire-or-enqueue"):
+            result = b.acquire_or_enqueue(
+                args.task_id or "",
+                args.workspace_uuid or "",
+                args.surface_uuid or "",
+                args.resource or "",
+                herdr_session=args.herdr_session,
+                pane_id=args.pane_id,
+                agent_name=args.agent_name,
+                holder_pid=args.holder_pid,
+                ttl_seconds=args.ttl_seconds,
+            )
+        elif args.command == "heartbeat":
+            result = b.heartbeat(args.ticket, token=args.token)
+        elif args.command in ("reclaim-stale", "reap"):
+            result = b.reclaim_stale_tickets(
+                force_ticket_id=args.ticket if args.force and args.ticket else None,
+                promote_next=not args.no_promote,
+            )
+        elif args.command == "inspect-locks":
+            result = b.inspect_locks()
+        elif args.command == "locks":
+            result = b.list_locks_snapshot()
+        elif args.command == "unlock":
+            target = args.target or args.ticket or args.resource
+            result = b.unlock(
+                target,
+                reason=args.reason,
+                promote_next=not args.no_promote,
+                force=args.force,
+            )
+        elif args.command == "cancel":
+            result = b.cancel_ticket(args.ticket or args.target, reason=args.reason)
+        elif args.command == "release-and-wake":
+            proof_payload = json.loads(Path(args.proof).read_text()) if args.proof else "{}"
+            result = b.release_and_wake(args.ticket, token=args.token, release_proof=proof_payload)
+        elif args.command == "promote-next":
+            result = b.promote_next_waiting(args.resource)
         else:
             result = b.status()
         print(json.dumps(result, ensure_ascii=False, indent=2))
