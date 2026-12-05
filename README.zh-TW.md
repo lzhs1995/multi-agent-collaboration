@@ -1,12 +1,36 @@
-<p align="center"><img src="assets/logo.svg" alt="多 Agent 協作：有界分工、共享證據" width="900"></p>
+<div align="center">
+
+<img src="assets/logo.svg" alt="多 Agent 協作：有界分工、共享證據" width="720">
 
 # 多 Agent 協作
 
-[English](README.md) · [Agent 入門](docs/agent-quickstart.md) · [技能契約](SKILL.md) · [版本紀錄](CHANGELOG.md)
+**讓既有 Codex 與 Claude Code 會話組成團隊的規則與本機工具：已送出、已收到、已產出與已驗收分別記錄、分別可查。**
+
+[![Offline Checks](https://github.com/lzhs1995/multi-agent-collaboration/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/multi-agent-collaboration/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![Live transport: macOS](https://img.shields.io/badge/live_transport-macOS-555)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
+
+[English](README.md) · 繁體中文
+
+[觀看示範](#demo) · [版本](#版本與協作環境) · [先檢查](#先檢查再安裝) · [驗證](#驗證與維護)
+
+</div>
+
+[Agent 入門](docs/agent-quickstart.md) · [技能契約](SKILL.md) · [版本紀錄](CHANGELOG.md)
 
 讓既有 Codex 與 Claude Code 會話以明確分工、可追溯交接及獨立審查共同完成任務。保留各自上下文，分別記錄「已送出」「已收到」「已產出」與「已驗收」，避免把終端活動當成工作完成。
 
 本專案提供協作規則、任務紀錄與本機輔助程式。模型訂閱、憑證及終端應用需自行備妥。
+
+<a id="demo"></a>
+
+## 示範
+
+<a href="https://youtu.be/wdnxgLSzQDc"><img src="https://i.ytimg.com/vi/wdnxgLSzQDc/maxresdefault.jpg" alt="交接要有證據" width="400"></a> <a href="https://youtu.be/TQ26dOofnvs"><img src="https://i.ytimg.com/vi/TQ26dOofnvs/maxresdefault.jpg" alt="六項離線傳輸測試" width="400"></a>
+<br><sub>交接要有證據（0:30）· 六項離線傳輸測試（3:03）· English / 繁體中文字幕 · 合成夾具</sub>
+
+以合成終端與轉錄夾具測試實際傳輸程式的六個案例；涵蓋送出與收件，未拍攝真實雙代理交接或後續讀取、回報、驗收階段。兩支影片皆為無聲剪輯版，附繁中／英文燒錄字幕。
 
 ## 三個專案如何配合
 
@@ -22,12 +46,16 @@
 
 ## 版本與協作環境
 
-| 分支 | 內容 | 使用方式 |
-|---|---|---|
-| `main`／0.4.79 | macOS cmux 通訊、Codex／Claude 整合與證據恢復工具 | 使用下列指令 |
-| [Herdr 開發分支](https://github.com/lzhs1995/multi-agent-collaboration/tree/feature/nested-research-skills-s40-20261104) | 共同契約、Herdr 終端內協作、cmux 跨終端協調與章節團隊 | 新任務先讀該分支的 SKILL 及對應 profile |
+以下依 GitHub 儲存庫記錄於 **2026-12-05**：
 
-Herdr 整合尚未納入預設分支；狀態見 [PR #110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110) 與 [PR #111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)。既有任務保留原版本、控制器及原嘗試；移動終端不會自動遷移任務。
+| 參照 | 身分 | 內容 |
+|---|---|---|
+| `main` | `f7c8a84`（2026-12-05），tag `v0.5.2` | 預設分支。已含 [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110)、[#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)、[#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115) 合入的 Herdr 整合：Herdr 終端內協作、cmux 跨終端協調與章節團隊 |
+| GitHub 最新 Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0)，`7409ebf`（2026-11-27） | Herdr 與 cmux 協作。tag `v0.5.1`、`v0.5.2` 沒有各自的 GitHub Release |
+| 傳輸版本 | `VERSION` = `0.4.79` | v0.5 線刻意保留，見 [CHANGELOG.md](CHANGELOG.md) 開頭 |
+| 先前的 cmux 線 | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79)，`d1f7848` | Herdr 整合之前的 macOS cmux 通訊 |
+
+本頁先前連結的 Herdr 開發分支已經由 #111 合入。既有任務保留原版本、控制器及原嘗試；移動終端不會自動遷移任務。
 
 ## 先檢查，再安裝
 
