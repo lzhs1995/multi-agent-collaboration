@@ -80,8 +80,13 @@ and Word context, `enter_before_ns` / `entered_ns` bracket context entry, and
 `entered_ns` to `exit_before_ns` is a confirmed-held lower bound;
 `enter_before_ns` to `exited_ns` is the enclosing upper bound including entry
 waiting and exit overhead. These are context bounds, **not exact flock times**.
-If a caller already owns the reentrant Word lock, its physical ownership can
-start earlier and end later; `physical_flock_duration_ns` therefore stays null.
+When the Office runtime supports the keyword-only `measurement` parameter,
+the worker also reads its matched acquire and unlock observations for the outer
+Word flock. `physical_hold_lower_ns` spans acquire return to unlock call and
+`physical_hold_upper_ns` spans acquire call to unlock return. Both stay null
+for older runtimes, reentrant ownership and incomplete observations.
+`physical_flock_duration_ns` stays null because the kernel transitions occur
+inside the calls. The worker emits timing after both contexts exit normally.
 The native-operation interval excludes the before/after observations; a custom
 operation is explicitly labelled and may contain more than `native_phase`.
 The service's existing inner-context seconds are retained separately and never
