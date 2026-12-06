@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -18,7 +19,17 @@ from typing import Any
 
 
 DEFAULT_PEAK_BYTES = 52_428_800  # 50 MB
-DEFAULT_DISK_GATE_BIN = Path("/Users/lzhs/.local/bin/agent-goal-disk")
+
+
+def default_disk_gate_bin() -> Path:
+    return Path(
+        os.environ.get("MAC_ORCH_DISK_GATE_BIN")
+        or shutil.which("agent-goal-disk")
+        or (Path.home() / ".local/bin/agent-goal-disk")
+    )
+
+
+DEFAULT_DISK_GATE_BIN = default_disk_gate_bin()
 PORT_POOL_START = 18100
 PORT_POOL_END = 18999
 SLICE_SPEC_FILENAME = ".orch-slice.json"
@@ -171,13 +182,13 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any], mode: int = 0o644
 def check_disk_gate(
     peak_bytes: int = DEFAULT_PEAK_BYTES,
     *,
-    disk_gate_bin: str | os.PathLike[str] = DEFAULT_DISK_GATE_BIN,
+    disk_gate_bin: str | os.PathLike[str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Run agent-goal-disk admission preflight when binary exists; raise InsufficientDiskError on LOW_SPACE."""
     if peak_bytes < 0:
         raise ValueError("peak_bytes must be non-negative")
-    bin_path = Path(disk_gate_bin)
+    bin_path = default_disk_gate_bin() if disk_gate_bin is None else Path(disk_gate_bin)
     if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
         return {"status": "SKIPPED_NO_BINARY", "peak_bytes": int(peak_bytes)}
 
@@ -491,7 +502,7 @@ def create_slice(
     state_dir: str | os.PathLike[str] | None = None,
     enforce_disk_gate: bool = True,
     peak_bytes: int = DEFAULT_PEAK_BYTES,
-    disk_gate_bin: str | os.PathLike[str] = DEFAULT_DISK_GATE_BIN,
+    disk_gate_bin: str | os.PathLike[str] | None = None,
     port_range: tuple[int, int] = (PORT_POOL_START, PORT_POOL_END),
     port_probe: Callable[[int], bool] | None = None,
     disk_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
@@ -800,13 +811,13 @@ class WorkspaceIsolator:
         *,
         enforce_disk_gate: bool = True,
         peak_bytes: int = DEFAULT_PEAK_BYTES,
-        disk_gate_bin: str | os.PathLike[str] = DEFAULT_DISK_GATE_BIN,
+        disk_gate_bin: str | os.PathLike[str] | None = None,
         port_range: tuple[int, int] = (PORT_POOL_START, PORT_POOL_END),
     ) -> None:
         self.state_dir = default_state_dir(state_dir)
         self.enforce_disk_gate = enforce_disk_gate
         self.peak_bytes = peak_bytes
-        self.disk_gate_bin = Path(disk_gate_bin)
+        self.disk_gate_bin = default_disk_gate_bin() if disk_gate_bin is None else Path(disk_gate_bin)
         self.port_range = port_range
 
     def create_slice(

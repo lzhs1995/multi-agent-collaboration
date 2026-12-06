@@ -49,6 +49,13 @@ WORKFLOW_STAGES: tuple[str, ...] = (
     "done",
 )
 TERMINAL_HALT_STATES: frozenset[str] = frozenset({"blocked", "failed", "interrupted"})
+DRIVER_REGISTRY: dict[str, Callable[..., drivers.HarnessDriver]] = {
+    "herdr": drivers.HerdrNativeDriver,
+    "claude_stream_json": drivers.ClaudeStreamJsonDriver,
+    "codex_rpc": drivers.CodexControlDriver,
+    "acp": drivers.OptionalAcpStdioDriver,
+    "local_cmd": drivers.LocalCommandDriver,
+}
 DEFAULT_MAX_PARALLEL = 3
 DEFAULT_MAX_TURNS = 6
 DEFAULT_MAX_DURATION_SECONDS = 1800.0
@@ -396,15 +403,28 @@ class OrchestratorEngine:
             merged_ro = list(dict.fromkeys([*readonly_contracts, *[str(x) for x in (item.get("readonly_contracts") or [])]]))
             writable = [str(x) for x in (item.get("writable_paths") if item.get("writable_paths") is not None else ["."])]
 
+            raw_driver = str(item.get("driver") or "herdr").lower()
+            if raw_driver in {"claude-stream-json", "stream_json"}:
+                raw_driver = "claude_stream_json"
+            elif raw_driver in {"codex-control"}:
+                raw_driver = "codex_rpc"
+            elif raw_driver in {"local", "subprocess"}:
+                raw_driver = "local_cmd"
+            default_agent_kind = "claude" if raw_driver == "claude_stream_json" else "codex"
+
             normalized_slices.append(
                 {
                     "slice_id": sid,
                     "mode": smode,
                     "branch": str(item.get("branch") or (f"orch/{run_id}/{sid}" if smode == "git_worktree" else "")),
-                    "driver": str(item.get("driver") or "herdr").lower(),
-                    "agent_kind": str(item.get("agent_kind") or item.get("kind") or "codex").lower(),
+                    "driver": raw_driver,
+                    "agent_kind": str(item.get("agent_kind") or item.get("kind") or default_agent_kind).lower(),
                     "herdr_session": str(item.get("herdr_session") or spec.get("herdr_session") or ""),
-                    "station": str(item.get("station") or spec.get("station") or "chatflowsai-lzhs"),
+                    "station": str(item.get("station") or spec.get("station") or ("linxi" if raw_driver == "claude_stream_json" else "chatflowsai-lzhs")),
+                    "key": item.get("key") or item.get("mg_key"),
+                    "claude_stream_command": item.get("claude_stream_command"),
+                    "stream_log_path": item.get("stream_log_path"),
+                    "tee_log": bool(item.get("tee_log", False)),
                     "model": str(item.get("model") or spec.get("model") or "gpt-5.4"),
                     "reasoning_effort": str(item.get("reasoning_effort") or "high"),
                     "sandbox_mode": str(item.get("sandbox_mode") or "workspace-write"),
@@ -894,7 +914,7 @@ class OrchestratorEngine:
             )
             return self.store.load(run_id)["slices"][sid]
         finally:
-            if handle is not None and handle.driver_kind in {"acp", "local_cmd"}:
+            if handle is not None and handle.driver_kind in {"acp", "local_cmd", "claude_stream_json"}:
                 try:
                     drv.teardown_slice(handle, close_pane=False)
                 except Exception:

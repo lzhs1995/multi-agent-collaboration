@@ -153,6 +153,7 @@ class AcpStdioDriverTests(unittest.TestCase):
 
     def test_protocol_conformance_across_all_drivers(self) -> None:
         self.assertIsInstance(drivers.OptionalAcpStdioDriver(), drivers.HarnessDriver)
+        self.assertIsInstance(drivers.ClaudeStreamJsonDriver(mg_bin="mg"), drivers.HarnessDriver)
         self.assertIsInstance(drivers.HerdrNativeDriver(herdr_bin="/bin/echo"), drivers.HarnessDriver)
         self.assertIsInstance(drivers.CodexControlDriver(), drivers.HarnessDriver)
         self.assertIsInstance(drivers.LocalCommandDriver(), drivers.HarnessDriver)
@@ -236,10 +237,37 @@ class HerdrAndControlDriversTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_herdr_launch_commands_codex_claude_and_agy(self) -> None:
-        drv = drivers.HerdrNativeDriver(
-            herdr_bin="/opt/homebrew/bin/herdr",
-            mg_bin="/Users/lzhs/.local/bin/mg",
-            agy_home_bin="/Users/lzhs/.local/bin/agy-home",
+        fake_home = self.root / "fake_home"
+        shim_dir = fake_home / ".local/bin"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        for tool in ("mg", "agy-home", "agy", "herdr"):
+            p = shim_dir / tool
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        isolated_env = {"HOME": str(fake_home), "PATH": "/usr/bin:/bin"}
+        drv = drivers.HerdrNativeDriver(environ=isolated_env)
+        self.assertEqual(drv.mg_bin, str(shim_dir / "mg"))
+        self.assertEqual(drv.agy_home_bin, str(shim_dir / "agy-home"))
+        self.assertEqual(drv.herdr_bin, str(shim_dir / "herdr"))
+
+        # PATH shim takes precedence over HOME fallback, and MAC_ORCH_MG_BIN overrides both
+        path_dir = self.root / "path_shims"
+        path_dir.mkdir(parents=True, exist_ok=True)
+        path_mg = path_dir / "mg"
+        path_mg.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        path_mg.chmod(0o755)
+        self.assertEqual(
+            drivers.resolve_tool_bin("mg", "MAC_ORCH_MG_BIN", environ={"HOME": str(fake_home), "PATH": str(path_dir)}),
+            str(path_mg),
+        )
+        self.assertEqual(
+            drivers.resolve_tool_bin(
+                "mg",
+                "MAC_ORCH_MG_BIN",
+                environ={"HOME": str(fake_home), "PATH": str(path_dir), "MAC_ORCH_MG_BIN": "/custom/mg-bin"},
+            ),
+            "/custom/mg-bin",
         )
         cx_cmd = drv.build_launch_command(
             {
@@ -798,10 +826,7 @@ class MacOrchCliTests(unittest.TestCase):
 
         rc_rb, rb_out, _ = self._run_cli("rollback-info")
         self.assertEqual(rc_rb, 0)
-        self.assertIn(
-            "/Users/lzhs/.local/state/multi-agent-collaboration/rollback-v052-20261205/rollback_to_v052.py --apply",
-            rb_out,
-        )
+        self.assertIn("rollback_to_v052.py --apply", rb_out)
 
         rc_top, top_out, _ = self._run_cli("top", "--iterations", "1", "--interval", "0.05")
         self.assertEqual(rc_top, 0)
@@ -846,6 +871,269 @@ class MacOrchCliTests(unittest.TestCase):
         self.assertEqual([m for m, _ in calls], ["thread/start", "turn/start", "thread/read", "turn/interrupt"])
 
 
+class R2HardeningDriversAndStreamJsonTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.fake_home = self.base / "home"
+        self.bin_dir = self.fake_home / ".local/bin"
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+        self.mg_shim = self.bin_dir / "mg"
+        self._write_mg_stream_shim()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_mg_stream_shim(self) -> None:
+        shim_code = textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json
+            import os
+            from pathlib import Path
+            import sys
+            import time
+
+            # Record exact argv for verification
+            argv_log = os.environ.get("MOCK_MG_ARGV_LOG")
+            if argv_log:
+                Path(argv_log).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+
+            mode = os.environ.get("MOCK_CLAUDE_MODE", "normal")
+            if mode == "write_file":
+                Path("stream_created.txt").write_text("from_claude_stream_json\\n", encoding="utf-8")
+
+            def emit(obj):
+                sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\\n")
+                sys.stdout.flush()
+
+            emit({{"type": "system", "subtype": "init", "session_id": "cc-stream-001"}})
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                user_msg = json.loads(line)
+                if mode == "slow":
+                    for _ in range(200):
+                        time.sleep(0.05)
+                # Replay user message (--replay-user-messages)
+                emit(user_msg)
+                prompt_text = ((user_msg.get("message") or {{}}).get("content") or "")
+                if mode == "503":
+                    emit({{
+                        "type": "result",
+                        "subtype": "error_during_execution",
+                        "is_error": True,
+                        "session_id": "cc-stream-001",
+                        "result": "API Error: 503 Service Unavailable",
+                    }})
+                    continue
+                emit({{
+                    "type": "assistant",
+                    "session_id": "cc-stream-001",
+                    "message": {{
+                        "role": "assistant",
+                        "content": [{{"type": "text", "text": f"handled:{{prompt_text}}"}}],
+                    }},
+                }})
+                emit({{
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": False,
+                    "session_id": "cc-stream-001",
+                    "result": f"handled:{{prompt_text}}",
+                }})
+            """
+        )
+        self.mg_shim.write_text(shim_code, encoding="utf-8")
+        self.mg_shim.chmod(0o755)
+
+    def test_claude_stream_json_driver_path_shim_multi_turn_tee_outage_and_interrupt(self) -> None:
+        work_dir = self.base / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        argv_log = self.base / "mg_argv.json"
+        tee_log = self.base / "claude_tee.jsonl"
+
+        shim_env = {
+            **os.environ,
+            "HOME": str(self.fake_home),
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "MOCK_MG_ARGV_LOG": str(argv_log),
+        }
+        drv = drivers.ClaudeStreamJsonDriver(environ=shim_env)
+        self.assertEqual(drv.mg_bin, str(self.mg_shim))
+
+        handle = drv.spawn_slice(
+            {
+                "run_id": "r-csj",
+                "slice_id": "s-csj",
+                "driver": "claude_stream_json",
+                "station": "linxi",
+                "key": "team-k",
+                "cwd": str(work_dir),
+                "stream_log_path": str(tee_log),
+                "initial_prompt": "turn-one",
+            }
+        )
+        try:
+            res1 = drv.wait_turn(handle, timeout_sec=10.0)
+            self.assertEqual(res1.status, "completed")
+            self.assertIn("handled:turn-one", res1.output_tail)
+            self.assertEqual(handle.metadata.get("claude_session_id"), "cc-stream-001")
+
+            recorded_argv = json.loads(argv_log.read_text(encoding="utf-8"))
+            self.assertEqual(
+                recorded_argv[:10],
+                [
+                    "cc",
+                    "linxi",
+                    "-k",
+                    "team-k",
+                    "--",
+                    "-p",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                ],
+            )
+            self.assertIn("--verbose", recorded_argv)
+            self.assertIn("--replay-user-messages", recorded_argv)
+            self.assertIn("--dangerously-skip-permissions", recorded_argv)
+
+            # Second turn over same live stream-json process without screen-scraping
+            drv.send_turn(handle, "turn-two")
+            res2 = drv.wait_turn(handle, timeout_sec=10.0)
+            self.assertEqual(res2.status, "completed")
+            self.assertIn("handled:turn-two", res2.output_tail)
+            self.assertTrue(tee_log.is_file())
+            self.assertGreaterEqual(len(tee_log.read_text(encoding="utf-8").splitlines()), 5)
+        finally:
+            drv.teardown_slice(handle)
+
+        # 503 gateway outage classification
+        drv_503 = drivers.ClaudeStreamJsonDriver(environ={**shim_env, "MOCK_CLAUDE_MODE": "503"})
+        h_503 = drv_503.spawn_slice(
+            {"run_id": "r-503", "slice_id": "s-503", "cwd": str(work_dir), "initial_prompt": "probe"}
+        )
+        try:
+            r_503 = drv_503.wait_turn(h_503, timeout_sec=10.0)
+            self.assertEqual(r_503.status, "gateway_outage")
+            self.assertEqual(r_503.gateway_error, "HTTP_503")
+        finally:
+            drv_503.teardown_slice(h_503)
+
+        # Deterministic SIGINT -> SIGTERM process-group interrupt
+        drv_slow = drivers.ClaudeStreamJsonDriver(environ={**shim_env, "MOCK_CLAUDE_MODE": "slow"})
+        h_slow = drv_slow.spawn_slice(
+            {"run_id": "r-slow", "slice_id": "s-slow", "cwd": str(work_dir), "initial_prompt": "sleep"}
+        )
+        try:
+            int_info = drv_slow.interrupt_slice(h_slow, escalate_sigterm=True, grace_sec=0.1)
+            self.assertTrue(int_info["interrupted"])
+            self.assertTrue(int_info["sigint_sent"])
+        finally:
+            drv_slow.teardown_slice(h_slow)
+
+    def test_engine_end_to_end_with_claude_stream_json_driver(self) -> None:
+        repo = self.base / "csj_repo"
+        _init_git_repo(repo)
+        shim_env = {
+            **os.environ,
+            "HOME": str(self.fake_home),
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "MOCK_CLAUDE_MODE": "write_file",
+        }
+        eng = engine.OrchestratorEngine(
+            state_dir=self.base / "state",
+            broker_root=self.base / "broker",
+            driver_factory=lambda s: drivers.select_driver(s, environ=shim_env),
+            enforce_disk_gate=False,
+        )
+        spec = {
+            "run_id": "run-csj-e2e",
+            "goal": "Verify claude_stream_json driver in OrchestratorEngine.",
+            "repo_root": str(repo),
+            "base_branch": "main",
+            "slices": [
+                {
+                    "slice_id": "csj-1",
+                    "driver": "claude_stream_json",
+                    "station": "linxi",
+                    "writable_paths": ["stream_created.txt"],
+                    "initial_prompt": "Create stream_created.txt",
+                    "gate_cmd": f"{sys.executable} -c \"from pathlib import Path; assert Path('stream_created.txt').is_file()\"",
+                }
+            ],
+        }
+        state = eng.run_up(spec)
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(
+            (repo / "stream_created.txt").read_text(encoding="utf-8").strip(),
+            "from_claude_stream_json",
+        )
+
+    def test_herdr_interrupt_preserves_unsubmitted_draft_and_wait_turn_separates_timeout(self) -> None:
+        border = "─" * 119
+        footer = "Gemini 4 Carbon (Medium) · acct · 周配额 41% · 5h 66% · 上下文 4.4%"
+        draft_screen = "\n".join((border, "> UNSUBMITTED_HUMAN_DRAFT", border, footer))
+        calls: list[list[str]] = []
+        signals: list[tuple[int, int]] = []
+
+        def runner_with_draft_and_timeout(argv, **kwargs):
+            calls.append(list(argv))
+            sub = argv[3:]
+            if sub[:2] == ["pane", "read"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=draft_screen, stderr="")
+            if sub[:2] == ["pane", "send-keys"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+            if sub[:2] == ["agent", "wait"]:
+                # Simulate rc=0 JSON payload reporting timeout/still-working (must NOT become 'completed'!)
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"result": {"status": "timeout", "timed_out": True}}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+        drv = drivers.HerdrNativeDriver(
+            herdr_bin="/mock/herdr",
+            mg_bin="mg",
+            runner=runner_with_draft_and_timeout,
+            sleep_fn=lambda _: None,
+            killpg_fn=lambda pgid, sig: signals.append((pgid, int(sig))),
+        )
+        handle = drivers.SliceHandle(
+            run_id="r-h",
+            slice_id="s-h",
+            driver_kind="herdr",
+            agent_kind="agy",
+            cwd=str(self.base),
+            herdr_session="test-sess",
+            pane_id="w1:p2",
+            pgid=51515,
+        )
+
+        # 1) Unsubmitted draft must block C-c and SIGINT when force=False
+        preserved = drv.interrupt_slice(handle, force=False)
+        self.assertFalse(preserved["interrupted"])
+        self.assertTrue(preserved["draft_preserved"])
+        self.assertEqual(preserved["reason"], "COMPOSER_DRAFT_PRESERVED")
+        self.assertEqual(signals, [])
+        self.assertFalse(any(c[3:5] == ["pane", "send-keys"] for c in calls))
+
+        # 2) force=True overrides draft check when explicitly forced
+        forced = drv.interrupt_slice(handle, force=True)
+        self.assertTrue(forced["interrupted"])
+        self.assertFalse(forced["draft_preserved"])
+        self.assertIn((51515, int(signal.SIGINT)), signals)
+
+        # 3) wait_turn must classify agent wait timeout distinctly as status='timeout'
+        wait_res = drv.wait_turn(handle, timeout_sec=0.5)
+        self.assertEqual(wait_res.status, "timeout")
+        self.assertNotEqual(wait_res.status, "completed")
+
+
 if __name__ == "__main__":
-    import unittest.mock
     unittest.main()

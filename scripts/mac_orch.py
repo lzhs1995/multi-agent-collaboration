@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 from typing import Any, Sequence
@@ -43,7 +44,16 @@ import resource_broker  # noqa: E402
 
 
 DISK_FLOOR_BYTES = 40_000_000_000  # 40 GB hard floor (decimal bytes per agent-goal-disk)
-ROLLBACK_DIR = Path("/Users/lzhs/.local/state/multi-agent-collaboration/rollback-v052-20261205")
+
+
+def resolve_rollback_dir() -> Path:
+    raw = (os.environ.get("MAC_ORCH_ROLLBACK_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".local/state/multi-agent-collaboration/rollback-v052-20261205"
+
+
+ROLLBACK_DIR = resolve_rollback_dir()
 ROLLBACK_SCRIPT = ROLLBACK_DIR / "rollback_to_v052.py"
 ROLLBACK_README = ROLLBACK_DIR / "README-ROLLBACK.md"
 
@@ -235,12 +245,14 @@ def _collect_locks_snapshot(broker_root: Path) -> dict[str, Any]:
             "resource_list": placeholders,
         }
 
-    broker = resource_broker.Broker(broker_root)
+    broker = resource_broker.Broker(broker_root, readonly=True)
     try:
-        # Ensure standard 4 resources appear in the dashboard view.
-        existing_names = {
-            r[0] for r in broker.db.execute("SELECT name FROM resources").fetchall()
-        }
+        # Ensure standard 4 resources appear in the dashboard view without mutating schema or rows.
+        existing_names = (
+            {r[0] for r in broker.db.execute("SELECT name FROM resources").fetchall()}
+            if broker._has_table("resources")
+            else set()
+        )
         snap = broker.list_locks_snapshot()
     finally:
         broker.db.close()
@@ -271,12 +283,13 @@ def _collect_locks_snapshot(broker_root: Path) -> dict[str, Any]:
 
 
 def collect_herdr_sessions_fast(timeout_sec: float = 0.4) -> list[dict[str, Any]]:
-    herdr_bin = "/opt/homebrew/bin/herdr"
-    if not os.path.isfile(herdr_bin) or not os.access(herdr_bin, os.X_OK):
+    herdr_bin = resource_broker.resolve_default_herdr_bin()
+    resolved = herdr_bin if os.path.sep in herdr_bin else (shutil.which(herdr_bin) or "")
+    if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
         return []
     try:
         proc = subprocess.run(
-            [herdr_bin, "session", "list", "--json"],
+            [resolved, "session", "list", "--json"],
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -484,7 +497,7 @@ def render_status_board(snapshot: dict[str, Any]) -> str:
 
 def _sync_cmux_sidebar_summary(snapshot: dict[str, Any]) -> bool:
     ws_id = os.environ.get("CMUX_WORKSPACE_ID", "").strip()
-    cmux_bin = "/opt/homebrew/bin/cmux"
+    cmux_bin = (os.environ.get("MAC_ORCH_CMUX_BIN") or shutil.which("cmux") or "/opt/homebrew/bin/cmux").strip()
     if not ws_id or not (os.path.isfile(cmux_bin) and os.access(cmux_bin, os.X_OK)):
         return False
     locks = snapshot["locks"]
@@ -673,6 +686,7 @@ def cmd_unlock(args: argparse.Namespace) -> int:
         res = broker.unlock(
             args.target,
             reason=args.reason,
+            token=args.token,
             promote_next=not args.no_promote,
             force=args.force,
         )
@@ -751,16 +765,19 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
 
 def cmd_rollback_info(args: argparse.Namespace) -> int:
+    rb_dir = resolve_rollback_dir()
+    rb_script = rb_dir / "rollback_to_v052.py"
+    rb_readme = rb_dir / "README-ROLLBACK.md"
     info = {
         "target_version": "v0.5.2 (f7c8a84a63b1)",
-        "rollback_dir": str(ROLLBACK_DIR),
-        "rollback_script": str(ROLLBACK_SCRIPT),
-        "readme_path": str(ROLLBACK_README),
-        "script_present": ROLLBACK_SCRIPT.is_file(),
+        "rollback_dir": str(rb_dir),
+        "rollback_script": str(rb_script),
+        "readme_path": str(rb_readme),
+        "script_present": rb_script.is_file(),
         "commands": {
-            "check_only": f"{ROLLBACK_SCRIPT} --check",
-            "apply_one_command": f"{ROLLBACK_SCRIPT} --apply",
-            "apply_with_queue_db": f"{ROLLBACK_SCRIPT} --apply --restore-queue-db",
+            "check_only": f"{rb_script} --check",
+            "apply_one_command": f"{rb_script} --apply",
+            "apply_with_queue_db": f"{rb_script} --apply --restore-queue-db",
         },
     }
     if args.json:
@@ -775,10 +792,10 @@ def cmd_rollback_info(args: argparse.Namespace) -> int:
     print("【mac-orch -> v0.5.2 脱离黑箱一键回滚入口】")
     print(render_unicode_table(["步骤", "作用", "参数摘要"], rows, max_col_widths=[26, 28, 48]))
     print("\n直接复制执行的完整绝对路径命令：")
-    print(f"  1. {ROLLBACK_SCRIPT} --check")
-    print(f"  2. {ROLLBACK_SCRIPT} --apply")
-    print(f"  3. {ROLLBACK_SCRIPT} --apply --restore-queue-db")
-    print(f"回滚说明文档：{ROLLBACK_README}")
+    print(f"  1. {rb_script} --check")
+    print(f"  2. {rb_script} --apply")
+    print(f"  3. {rb_script} --apply --restore-queue-db")
+    print(f"回滚说明文档：{rb_readme}")
     return 0
 
 
@@ -839,7 +856,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_unlock = sub.add_parser("unlock", help="Manually unlock a ticket ID or resource name")
     p_unlock.add_argument("target", help="Ticket UUID or resource name (e.g. word-zotero)")
-    p_unlock.add_argument("--force", action="store_true", help="Bypass live probe check when forced by human")
+    p_unlock.add_argument("--token", default=None, help="Matching lease token to unlock active ticket without --force")
+    p_unlock.add_argument("--force", action="store_true", help="Bypass live holder/probe check when forced by human")
     p_unlock.add_argument("--reason", default="HUMAN_CLI_UNLOCK", help="Audit reason recorded in release_proof")
     p_unlock.add_argument("--no-promote", action="store_true", help="Do not promote next waiting ticket")
     p_unlock.set_defaults(func=cmd_unlock)

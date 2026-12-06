@@ -2,6 +2,9 @@
 """Offline unit and integration tests for v0.6.0 unified resource broker, adapters, reaper, and wakeup."""
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,13 +17,15 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import unittest
+from unittest.mock import patch
 import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from resource_broker import Broker, ResourceBusy, os_lock  # noqa: E402
+import mac_orch  # noqa: E402
+from resource_broker import Broker, ResourceBusy, os_lock, resolve_default_herdr_bin  # noqa: E402
 from orch.resource_adapters import (  # noqa: E402
     ResourceAdapterRegistry,
     default_resource_Specs,
@@ -682,6 +687,293 @@ sys.exit(0)
             check=True,
         )
         self.assertEqual(json.loads(unl.stdout)["unlocked"]["status"], "RECLAIMED_STALE")
+
+    def test_readonly_status_and_locks_preserve_exact_db_sha256_and_schema(self):
+        ro_dir = self.root / "ro-legacy"
+        ro_dir.mkdir()
+        state_dir = self.root / "ro-orch-state"
+        db_path = ro_dir / "queue.sqlite3"
+
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript("""
+                CREATE TABLE resources(
+                  name TEXT PRIMARY KEY,
+                  external_locks TEXT NOT NULL,
+                  release_requirements TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE tickets(
+                  id TEXT PRIMARY KEY,
+                  task_id TEXT NOT NULL,
+                  workspace_uuid TEXT NOT NULL,
+                  surface_uuid TEXT NOT NULL,
+                  resource TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  requested REAL NOT NULL,
+                  token TEXT,
+                  expires REAL,
+                  pgid INTEGER,
+                  release_proof TEXT,
+                  invocations INTEGER NOT NULL DEFAULT 0
+                );
+            """)
+            conn.execute("INSERT INTO resources VALUES(?,?,?)", ("word-zotero", "[]", "{}"))
+            conn.execute(
+                "INSERT INTO tickets VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "ro-ticket-1",
+                    "ro-legacy-task",
+                    str(uuid.uuid4()),
+                    str(uuid.uuid4()),
+                    "word-zotero",
+                    "ACTIVE",
+                    1_700_000_000.0,
+                    "ro-token-1",
+                    1_700_000_600.0,
+                    None,
+                    None,
+                    1,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        expected_sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
+        expected_cols = [
+            "id", "task_id", "workspace_uuid", "surface_uuid", "resource",
+            "status", "requested", "token", "expires", "pgid", "release_proof", "invocations",
+        ]
+
+        ro_broker = Broker(ro_dir, readonly=True)
+        try:
+            registry = ResourceAdapterRegistry()
+            registry.register_override(
+                "word-zotero",
+                lambda r: {"resource": r, "state": "IDLE", "idle": True, "safe_to_reclaim": True, "reason": "IDLE"},
+            )
+            inspected = ro_broker.inspect_locks(now=1_700_010_000.0, adapter_registry=registry)
+            self.assertEqual(len(inspected), 1)
+            self.assertTrue(inspected[0]["stale_candidate"])
+            snap = ro_broker.list_locks_snapshot(now=1_700_010_000.0, adapter_registry=registry)
+            self.assertEqual(snap["active_count"], 1)
+        finally:
+            ro_broker.db.close()
+
+        # Verify CLI entrypoints (resource_broker.py locks/inspect-locks + mac_orch.py locks/status)
+        isolated_env = dict(os.environ)
+        isolated_env["HOME"] = str(self.root)
+        isolated_env["MULTI_AGENT_RESOURCE_ROOT"] = str(ro_dir)
+        isolated_env["MAC_ORCH_STATE_DIR"] = str(state_dir)
+
+        broker_py = str(SCRIPTS_DIR / "resource_broker.py")
+        for subcmd in ("inspect-locks", "locks", "status"):
+            res = subprocess.run(
+                [sys.executable, "-B", broker_py, subcmd, "--root", str(ro_dir)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=isolated_env,
+                check=True,
+            )
+            self.assertTrue(res.stdout.strip())
+
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with patch.dict(os.environ, isolated_env, clear=False), patch.object(
+            mac_orch, "collect_gateways_parallel", return_value=[]
+        ), patch.object(mac_orch, "collect_herdr_sessions_fast", return_value=[]):
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                self.assertEqual(
+                    mac_orch.main(["--state-dir", str(state_dir), "--broker-root", str(ro_dir), "locks", "--json"]),
+                    0,
+                )
+                self.assertEqual(
+                    mac_orch.main(["--state-dir", str(state_dir), "--broker-root", str(ro_dir), "status", "--json"]),
+                    0,
+                )
+
+        # Zero DDL, zero writes, zero WAL/SHM creation, exact SHA256 preserved!
+        self.assertEqual(hashlib.sha256(db_path.read_bytes()).hexdigest(), expected_sha)
+        self.assertFalse(Path(str(db_path) + "-wal").exists())
+        self.assertFalse(Path(str(db_path) + "-shm").exists())
+        verify_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            actual_cols = [r[1] for r in verify_conn.execute("PRAGMA table_info(tickets)").fetchall()]
+            res_names = [r[0] for r in verify_conn.execute("SELECT name FROM resources").fetchall()]
+        finally:
+            verify_conn.close()
+        self.assertEqual(actual_cols, expected_cols)
+        self.assertEqual(res_names, ["word-zotero"])
+
+    def test_unlock_refuses_live_holder_without_force_or_matching_token(self):
+        self.b.register_standard_resources()
+        t0 = 1_700_000_000.0
+        registry = ResourceAdapterRegistry()
+        registry.register_override(
+            "stata-workbench:17485",
+            lambda r: {"resource": r, "state": "IDLE", "idle": True, "safe_to_reclaim": True, "reason": "IDLE"},
+        )
+        registry.register_override(
+            "rstudio-clauder:default",
+            lambda r: {"resource": r, "state": "IDLE", "idle": True, "safe_to_reclaim": True, "reason": "IDLE"},
+        )
+
+        # 1. Holder with live PID refuses unforced unlock without matching token
+        live_pid_lease = self.b.acquire_or_enqueue(
+            "live-pid-task",
+            "",
+            "",
+            "stata-workbench:17485",
+            holder_pid=os.getpid(),
+            ttl_seconds=600.0,
+            now=t0,
+        )
+        with self.assertRaisesRegex(ResourceBusy, "ACTIVE_HOLDER_ALIVE_USE_FORCE_OR_TOKEN"):
+            self.b.unlock("stata-workbench:17485", now=t0 + 10.0, adapter_registry=registry)
+        with self.assertRaisesRegex(ResourceBusy, "ACTIVE_HOLDER_ALIVE_USE_FORCE_OR_TOKEN"):
+            self.b.unlock(
+                "stata-workbench:17485",
+                token="mismatch-fixture-token",
+                now=t0 + 10.0,
+                adapter_registry=registry,
+            )
+        self.assertEqual(self.b.get(live_pid_lease["id"])["status"], "ACTIVE")
+
+        # Matching token unlocks cleanly without --force!
+        by_token = self.b.unlock(
+            "stata-workbench:17485",
+            token=live_pid_lease["token"],
+            reason="OWNER_TOKEN_UNLOCK",
+            now=t0 + 15.0,
+            adapter_registry=registry,
+        )
+        self.assertEqual(by_token["unlocked"]["status"], "RECLAIMED_STALE")
+
+        # 2. Holder between operations (holder_pid=None, within real wall-clock TTL) also refuses unforced unlock via mac-orch CLI
+        real_now = __import__("time").time()
+        between_ops = self.b.acquire_or_enqueue(
+            "between-ops-task",
+            "",
+            "",
+            "rstudio-clauder:default",
+            holder_pid=None,
+            ttl_seconds=900.0,
+            now=real_now,
+        )
+        with self.assertRaisesRegex(ResourceBusy, "ACTIVE_HOLDER_ALIVE_USE_FORCE_OR_TOKEN"):
+            self.b.unlock("rstudio-clauder:default", now=real_now + 30.0, adapter_registry=registry)
+
+        out_blocked = io.StringIO()
+        with contextlib.redirect_stdout(out_blocked):
+            rc_blocked = mac_orch.main([
+                "--state-dir", str(self.root / "st"),
+                "--broker-root", str(self.broker_root),
+                "unlock", "rstudio-clauder:default",
+            ])
+        self.assertEqual(rc_blocked, 2)
+        self.assertIn("ACTIVE_HOLDER_ALIVE_USE_FORCE_OR_TOKEN", out_blocked.getvalue())
+
+        out_token = io.StringIO()
+        with contextlib.redirect_stdout(out_token):
+            rc_ok = mac_orch.main([
+                "--state-dir", str(self.root / "st"),
+                "--broker-root", str(self.broker_root),
+                "unlock", "rstudio-clauder:default",
+                "--token", between_ops["token"],
+                "--reason", "CLI_MATCHING_TOKEN",
+            ])
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(json.loads(out_token.getvalue())["unlocked"]["status"], "RECLAIMED_STALE")
+
+    def test_guarded_herdr_wrapper_preference_and_codex_wakeup_receipt_deferral(self):
+        fake_home = self.root / "fake-home"
+        guarded_dir = fake_home / ".local" / "bin"
+        guarded_dir.mkdir(parents=True)
+        guarded_herdr = _write_executable(guarded_dir / "herdr", "#!/bin/sh\nexit 0\n")
+
+        with patch.dict(os.environ, {"HOME": str(fake_home)}, clear=False), patch.object(
+            Path, "home", return_value=fake_home
+        ):
+            os.environ.pop("MAC_ORCH_HERDR_BIN", None)
+            os.environ.pop("HERDR_BIN", None)
+            self.assertEqual(resolve_default_herdr_bin(), str(guarded_herdr))
+            os.environ.pop("MAC_ORCH_ROLLBACK_DIR", None)
+            self.assertEqual(
+                mac_orch.resolve_rollback_dir(),
+                fake_home / ".local/state/multi-agent-collaboration/rollback-v052-20261205",
+            )
+        with patch.dict(os.environ, {"MAC_ORCH_ROLLBACK_DIR": str(self.root / "custom-rb")}, clear=False):
+            self.assertEqual(mac_orch.resolve_rollback_dir(), self.root / "custom-rb")
+
+        # Codex pane wakeup must write receipt JSON and NEVER dispatch herdr agent prompt
+        self.b.register_standard_resources()
+        self.pane_status_file.write_text(
+            json.dumps({
+                "result": {
+                    "panes": [
+                        {"pane_id": "w1:p1", "agent": "claude", "agent_status": "idle"},
+                        {"pane_id": "w1:p2", "agent": "codex", "agent_status": "idle"},
+                    ]
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        t0 = 1_700_000_000.0
+        holder = self.b.acquire_or_enqueue(
+            "claude-holder",
+            "",
+            "",
+            "stata-workbench:17485",
+            herdr_session="sess-mixed",
+            pane_id="w1:p1",
+            agent_name="t1-impl-cc",
+            holder_pid=os.getpid(),
+            now=t0,
+        )
+        codex_waiter = self.b.acquire_or_enqueue(
+            "codex-waiter",
+            "",
+            "",
+            "stata-workbench:17485",
+            herdr_session="sess-mixed",
+            pane_id="w1:p2",
+            agent_name="t1-impl-cx",
+            holder_pid=os.getpid(),
+            now=t0 + 3.0,
+        )
+        self.assertEqual(codex_waiter["status"], "WAITING")
+
+        rel = self.b.release_and_wake(
+            holder["id"],
+            token=holder["token"],
+            now=t0 + 15.0,
+            herdr_bin=str(self.mock_herdr),
+            roster_bin=str(self.mock_roster),
+        )
+        promoted = rel["promoted"]
+        self.assertEqual(promoted["id"], codex_waiter["id"])
+        self.assertEqual(promoted["status"], "ACTIVE")
+        wake = promoted["wakeup"]
+        self.assertFalse(wake["woken"])
+        self.assertTrue(wake["deferred"])
+        self.assertEqual(wake["reason"], "CODEX_TUI_WAKE_VIA_RECEIPT_ONLY")
+
+        receipt_file = self.broker_root / "wakeups" / f"{codex_waiter['id']}.json"
+        self.assertTrue(receipt_file.is_file())
+        receipt_doc = json.loads(receipt_file.read_text(encoding="utf-8"))
+        self.assertEqual(receipt_doc["schema"], "mac-orch-wakeup-receipt-v1")
+        self.assertEqual(receipt_doc["ticket_id"], codex_waiter["id"])
+        self.assertEqual(receipt_doc["token"], promoted["token"])
+        self.assertEqual(receipt_doc["agent_kind"], "codex")
+
+        # Confirm zero prompt injection and zero check-draft against Codex TUI
+        calls = self._read_calls()
+        prompt_calls = [c for c in calls if c["tool"] == "herdr" and "prompt" in c["argv"]]
+        roster_calls = [c for c in calls if c["tool"] == "herdr-roster"]
+        self.assertEqual(prompt_calls, [])
+        self.assertEqual(roster_calls, [])
 
 
 if __name__ == "__main__":

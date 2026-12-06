@@ -16,6 +16,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 import errno
 import glob
@@ -25,12 +26,13 @@ from pathlib import Path
 import re
 import selectors
 import shlex
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import time
-from typing import Any, Callable, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, IO, Protocol, Sequence, runtime_checkable
 import urllib.error
 import urllib.request
 
@@ -159,6 +161,7 @@ class HarnessDriver(Protocol):
         *,
         escalate_sigterm: bool = False,
         grace_sec: float = 2.0,
+        force: bool = False,
     ) -> dict[str, Any]: ...
 
     def teardown_slice(
@@ -521,27 +524,77 @@ def _pid_or_pgid_alive(pgid: int | None, pid: int | None) -> bool:
     return False
 
 
+def resolve_tool_bin(
+    tool_name: str,
+    env_var: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve CLI binary via env override -> PATH (`shutil.which`, skipping macOS `/usr/bin/mg` editor) -> `~/.local/bin/<tool>` -> bare name."""
+    env = os.environ if environ is None else environ
+    override = str(env.get(env_var) or "").strip()
+    if override:
+        return override
+    raw_path = env.get("PATH")
+    if raw_path is not None:
+        search_dirs = [d for d in raw_path.split(os.pathsep) if d]
+        for d in search_dirs:
+            cand = Path(d) / tool_name
+            if tool_name == "mg" and str(cand) == "/usr/bin/mg":
+                continue
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    else:
+        found = shutil.which(tool_name)
+        if found and not (tool_name == "mg" and found == "/usr/bin/mg"):
+            return found
+    home_raw = str(env.get("HOME") or "").strip()
+    home_dir = Path(home_raw).expanduser() if home_raw else Path.home()
+    candidate = home_dir / ".local/bin" / tool_name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return tool_name
+
+
+def resolve_herdr_cli_bin(*, environ: Mapping[str, str] | None = None) -> str:
+    """Resolve `herdr` via `MAC_ORCH_HERDR_BIN` -> `~/.local/bin/herdr` wrapper -> PATH -> `herdr_roster`."""
+    env = os.environ if environ is None else environ
+    override = str(env.get("MAC_ORCH_HERDR_BIN") or "").strip()
+    if override:
+        return override
+    home_raw = str(env.get("HOME") or "").strip()
+    home_dir = Path(home_raw).expanduser() if home_raw else Path.home()
+    local_wrapper = home_dir / ".local/bin/herdr"
+    if local_wrapper.is_file() and os.access(local_wrapper, os.X_OK):
+        return str(local_wrapper)
+    found = shutil.which("herdr", path=env.get("PATH"))
+    if found:
+        return found
+    return herdr_roster.resolve_herdr_bin()
+
+
 class HerdrNativeDriver:
-    """Primary zero-token driver for Claude Code, Codex, and Antigravity inside Herdr."""
+    """Primary zero-token driver for interactive human-shared Claude Code, Codex, and Antigravity panes."""
 
     def __init__(
         self,
         *,
         herdr_bin: str | None = None,
-        mg_bin: str = "/Users/lzhs/.local/bin/mg",
-        agy_home_bin: str = "/Users/lzhs/.local/bin/agy-home",
-        agy_bin: str = "/Users/lzhs/.local/bin/agy",
+        mg_bin: str | None = None,
+        agy_home_bin: str | None = None,
+        agy_bin: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         sleep_fn: Callable[[float], None] = time.sleep,
         killpg_fn: Callable[[int, int], None] = os.killpg,
         kill_fn: Callable[[int, int], None] = os.kill,
         protected_sessions: frozenset[str] = PROTECTED_LIVE_SESSIONS,
         transcript_watcher: TranscriptHealthWatcher | None = None,
+        environ: Mapping[str, str] | None = None,
     ):
-        self.herdr_bin = herdr_bin or herdr_roster.resolve_herdr_bin()
-        self.mg_bin = mg_bin if os.path.exists(mg_bin) else "mg"
-        self.agy_home_bin = agy_home_bin if os.path.exists(agy_home_bin) else "agy-home"
-        self.agy_bin = agy_bin if os.path.exists(agy_bin) else "agy"
+        self.herdr_bin = herdr_bin or resolve_herdr_cli_bin(environ=environ)
+        self.mg_bin = mg_bin or resolve_tool_bin("mg", "MAC_ORCH_MG_BIN", environ=environ)
+        self.agy_home_bin = agy_home_bin or resolve_tool_bin("agy-home", "MAC_ORCH_AGY_HOME_BIN", environ=environ)
+        self.agy_bin = agy_bin or resolve_tool_bin("agy", "MAC_ORCH_AGY_BIN", environ=environ)
         self.runner = runner
         self.sleep_fn = sleep_fn
         self.killpg_fn = killpg_fn
@@ -970,11 +1023,42 @@ class HerdrNativeDriver:
                     payload = json.loads(wait_proc.stdout or "{}")
                 except json.JSONDecodeError:
                     payload = {}
-                agent_state = (
-                    (payload.get("result") or {}).get("agent_status")
-                    or (payload.get("result") or {}).get("status")
-                    or "idle"
+                result_obj = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+                err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+                err_code = str(err_obj.get("code") or "").lower()
+                wait_reason = str(
+                    result_obj.get("reason")
+                    or result_obj.get("outcome")
+                    or result_obj.get("wait_status")
+                    or ""
+                ).lower()
+                raw_status = str(
+                    result_obj.get("agent_status")
+                    or result_obj.get("status")
+                    or ""
+                ).lower()
+
+                # Never conflate an `agent wait` timeout, stall, or still-working state with `completed`.
+                is_wait_timeout = (
+                    bool(result_obj.get("timed_out"))
+                    or err_code in {"timeout", "timed_out", "agent_prompt_stalled", "stalled"}
+                    or wait_reason in {"timeout", "timed_out", "agent_prompt_stalled", "stalled"}
+                    or raw_status in {"timeout", "timed_out", "agent_prompt_stalled", "stalled", "working"}
                 )
+                if is_wait_timeout:
+                    if time.monotonic() >= deadline:
+                        return TurnResult(
+                            status="timeout",
+                            exit_reason="HERDR_AGENT_WAIT_TIMEOUT",
+                            output_tail=last_tail,
+                            transcript_events=collected_events,
+                            elapsed_seconds=round(time.monotonic() - t0, 3),
+                            raw=payload,
+                        )
+                    self.sleep_fn(0.05)
+                    continue
+
+                agent_state = raw_status or "idle"
                 read_proc = self._herdr_cmd(
                     handle.herdr_session,
                     ["pane", "read", handle.pane_id, "--source", "recent-unwrapped", "--lines", "40"],
@@ -999,15 +1083,26 @@ class HerdrNativeDriver:
                     raw=payload,
                 )
 
-            stderr_text = (wait_proc.stderr or "").strip()
-            if "timeout" not in stderr_text.lower() and "stalled" not in stderr_text.lower():
-                return TurnResult(
-                    status="error",
-                    exit_reason=f"HERDR_WAIT_ERROR:{wait_proc.returncode}",
-                    output_tail=stderr_text[:600] or last_tail,
-                    transcript_events=collected_events,
-                    elapsed_seconds=round(time.monotonic() - t0, 3),
-                )
+            stderr_text = (wait_proc.stderr or wait_proc.stdout or "").strip()
+            lower_err = stderr_text.lower()
+            if "timeout" in lower_err or "stalled" in lower_err:
+                if time.monotonic() >= deadline:
+                    return TurnResult(
+                        status="timeout",
+                        exit_reason="HERDR_AGENT_WAIT_TIMEOUT",
+                        output_tail=stderr_text[:600] or last_tail,
+                        transcript_events=collected_events,
+                        elapsed_seconds=round(time.monotonic() - t0, 3),
+                    )
+                self.sleep_fn(0.05)
+                continue
+            return TurnResult(
+                status="error",
+                exit_reason=f"HERDR_WAIT_ERROR:{wait_proc.returncode}",
+                output_tail=stderr_text[:600] or last_tail,
+                transcript_events=collected_events,
+                elapsed_seconds=round(time.monotonic() - t0, 3),
+            )
 
     def interrupt_slice(
         self,
@@ -1015,8 +1110,25 @@ class HerdrNativeDriver:
         *,
         escalate_sigterm: bool = False,
         grace_sec: float = 2.0,
+        force: bool = False,
     ) -> dict[str, Any]:
-        """Deterministic interrupt via Herdr C-c + OS SIGINT (and optional SIGTERM escalation)."""
+        """Deterministic interrupt via Herdr C-c + OS SIGINT; preserves unsubmitted human drafts unless `force=True`."""
+        draft_report: dict[str, Any] | None = None
+        if handle.herdr_session and handle.pane_id and not force:
+            draft_report = herdr_roster.check_pane_compose_draft(
+                self.herdr_bin, handle.herdr_session, handle.pane_id, runner=self.runner
+            )
+            if draft_report.get("compose_state") == "draft":
+                return {
+                    "interrupted": False,
+                    "herdr_ctrl_c": False,
+                    "sigint_sent": False,
+                    "sigterm_sent": False,
+                    "draft_preserved": True,
+                    "reason": "COMPOSER_DRAFT_PRESERVED",
+                    "compose_report": draft_report,
+                }
+
         sent_keys = False
         if handle.herdr_session and handle.pane_id:
             proc = self._herdr_cmd(handle.herdr_session, ["pane", "send-keys", handle.pane_id, "C-c"])
@@ -1048,6 +1160,7 @@ class HerdrNativeDriver:
             "herdr_ctrl_c": sent_keys,
             "sigint_sent": sigint_sent,
             "sigterm_sent": sigterm_sent,
+            "draft_preserved": False,
         }
 
     def teardown_slice(
@@ -1175,6 +1288,7 @@ class CodexControlDriver:
         *,
         escalate_sigterm: bool = False,
         grace_sec: float = 2.0,
+        force: bool = False,
     ) -> dict[str, Any]:
         with self.rpc_factory(socket_path=self.socket_path, timeout=min(10.0, self.timeout)) as client:
             res = client.request("turn/interrupt", {"threadId": handle.rpc_thread_id})
@@ -1549,6 +1663,7 @@ class OptionalAcpStdioDriver:
         *,
         escalate_sigterm: bool = False,
         grace_sec: float = 2.0,
+        force: bool = False,
     ) -> dict[str, Any]:
         sess = self._sessions.get(self._key(handle.run_id, handle.slice_id))
         cancel_notified = False
@@ -1726,6 +1841,7 @@ class LocalCommandDriver:
         *,
         escalate_sigterm: bool = False,
         grace_sec: float = 2.0,
+        force: bool = False,
     ) -> dict[str, Any]:
         sigint_sent = _kill_process_group(handle.pgid, handle.pid, signal.SIGINT)
         sigterm_sent = False
@@ -1772,11 +1888,449 @@ class LocalCommandDriver:
         return probe_magpie_gateways(stations, timeout_sec=timeout_sec)
 
 
+class _ClaudeStreamSession:
+    """Internal state for a headless `mg cc ... -- -p --input-format stream-json --output-format stream-json` process."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], *, tee_handle: IO[str] | None = None, tee_path: str = ""):
+        self.proc = proc
+        self.tee_handle = tee_handle
+        self.tee_path = tee_path
+        self.buffer = bytearray()
+        self.session_id = ""
+        self.turns_sent = 0
+        self.awaiting_result = False
+
+
+class ClaudeStreamJsonDriver:
+    """Deterministic headless Claude Code driver via `--input-format stream-json --output-format stream-json`.
+
+    Eliminates terminal screen-scraping and `check-draft` dependencies for orchestrated slices:
+    launches `mg cc <station> [-k <key>] -- -p --input-format stream-json --output-format stream-json
+    --verbose --replay-user-messages [--dangerously-skip-permissions]`, writes NDJSON user turns to stdin,
+    streams NDJSON events from stdout (with optional real-time tee log), and interrupts via process-group
+    `SIGINT` -> `SIGTERM`.
+    """
+
+    def __init__(
+        self,
+        *,
+        mg_bin: str | None = None,
+        environ: Mapping[str, str] | None = None,
+        killpg_fn: Callable[[int, int], None] = os.killpg,
+        kill_fn: Callable[[int, int], None] = os.kill,
+    ) -> None:
+        self.mg_bin = mg_bin or resolve_tool_bin("mg", "MAC_ORCH_MG_BIN", environ=environ)
+        self.environ = environ
+        self.killpg_fn = killpg_fn
+        self.kill_fn = kill_fn
+        self._sessions: dict[str, _ClaudeStreamSession] = {}
+
+    @staticmethod
+    def _key(run_id: str, slice_id: str) -> str:
+        return f"{run_id}::{slice_id}"
+
+    def build_launch_argv(self, slice_spec: Mapping[str, Any]) -> list[str]:
+        custom_cmd = slice_spec.get("claude_stream_command")
+        if isinstance(custom_cmd, str) and custom_cmd.strip():
+            return shlex.split(custom_cmd)
+        if isinstance(custom_cmd, list) and custom_cmd:
+            return [str(x) for x in custom_cmd]
+
+        mg_exe = resolve_tool_bin("mg", "MAC_ORCH_MG_BIN", environ=self.environ) if self.environ is not None else self.mg_bin
+        station = str(slice_spec.get("station") or "linxi").strip()
+        argv = [mg_exe, "cc", station]
+        api_key_alias = slice_spec.get("key") or slice_spec.get("mg_key")
+        if api_key_alias:
+            argv.extend(["-k", str(api_key_alias)])
+
+        claude_args = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--replay-user-messages",
+        ]
+        if slice_spec.get("bypass_permissions", True):
+            claude_args.append("--dangerously-skip-permissions")
+        model = slice_spec.get("model")
+        if model and str(model).strip() and not str(model).startswith("gpt-"):
+            claude_args.extend(["--model", str(model).strip()])
+        for extra in slice_spec.get("extra_args") or []:
+            s = str(extra)
+            if s not in claude_args:
+                claude_args.append(s)
+
+        argv.extend(["--", *claude_args])
+        return argv
+
+    @staticmethod
+    def _write_ndjson(sess: _ClaudeStreamSession, payload: Mapping[str, Any]) -> None:
+        if sess.proc.stdin is None or sess.proc.poll() is not None:
+            raise DriverError("CLAUDE_STREAM_CLOSED", "Claude stream-json process is not running.")
+        wire = (json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        sess.proc.stdin.write(wire)
+        sess.proc.stdin.flush()
+
+    @staticmethod
+    def _read_event(sess: _ClaudeStreamSession, deadline: float) -> dict[str, Any]:
+        if sess.proc.stdout is None:
+            raise DriverError("CLAUDE_STREAM_STDOUT_MISSING", "Claude stream-json stdout pipe unavailable.")
+        fd = sess.proc.stdout.fileno()
+        while True:
+            nl_idx = sess.buffer.find(b"\n")
+            if nl_idx != -1:
+                raw_bytes = bytes(sess.buffer[:nl_idx]).strip()
+                del sess.buffer[: nl_idx + 1]
+                if not raw_bytes:
+                    continue
+                line_text = raw_bytes.decode("utf-8", errors="replace")
+                if sess.tee_handle is not None:
+                    try:
+                        sess.tee_handle.write(line_text + "\n")
+                        sess.tee_handle.flush()
+                    except OSError:
+                        pass
+                try:
+                    parsed = json.loads(line_text)
+                except json.JSONDecodeError:
+                    return {"type": "raw_line", "text": line_text}
+                return parsed if isinstance(parsed, dict) else {"type": "value", "value": parsed}
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Claude stream-json read deadline exceeded")
+
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                ready = sel.select(timeout=min(0.2, remaining))
+            if not ready:
+                if sess.proc.poll() is not None and not sess.buffer:
+                    raise EOFError(f"Claude stream-json process exited with code {sess.proc.returncode}")
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise EOFError(f"Claude stream-json closed stdout (returncode={sess.proc.poll()})")
+            sess.buffer.extend(chunk)
+
+    def spawn_slice(
+        self,
+        slice_spec: dict[str, Any],
+        *,
+        initial_prompt: str | None = None,
+    ) -> SliceHandle:
+        run_id = str(slice_spec["run_id"])
+        slice_id = str(slice_spec["slice_id"])
+        cwd = str(Path(slice_spec.get("cwd") or slice_spec.get("worktree_path") or os.getcwd()).resolve())
+        base_env = dict(os.environ if self.environ is None else self.environ)
+        slice_env_vars = {str(k): str(v) for k, v in (slice_spec.get("env") or {}).items()}
+        env = {**base_env, **slice_env_vars}
+        env.setdefault("MAC_ORCH_RUN_ID", run_id)
+        env.setdefault("MAC_ORCH_SLICE_ID", slice_id)
+        if slice_spec.get("slice_spec_path"):
+            env.setdefault("MAC_ORCH_SLICE_SPEC", str(slice_spec["slice_spec_path"]))
+
+        argv = self.build_launch_argv(slice_spec)
+        tee_path_raw = slice_spec.get("stream_log_path")
+        if not tee_path_raw and slice_spec.get("tee_log"):
+            safe_sid = re.sub(r"[^A-Za-z0-9_.-]+", "-", slice_id)
+            tee_path_raw = str(Path(cwd) / f".orch-claude-stream-{safe_sid}.jsonl")
+
+        tee_fh: IO[str] | None = None
+        tee_path_str = ""
+        if tee_path_raw:
+            tpath = Path(str(tee_path_raw)).expanduser().resolve()
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tee_fh = tpath.open("a", encoding="utf-8")
+            tee_path_str = str(tpath)
+
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except BaseException:
+            if tee_fh is not None:
+                tee_fh.close()
+            raise
+
+        sess = _ClaudeStreamSession(proc, tee_handle=tee_fh, tee_path=tee_path_str)
+        key = self._key(run_id, slice_id)
+        self._sessions[key] = sess
+
+        handle = SliceHandle(
+            run_id=run_id,
+            slice_id=slice_id,
+            driver_kind="claude_stream_json",
+            agent_kind="claude",
+            cwd=cwd,
+            port=slice_spec.get("port"),
+            pid=proc.pid,
+            pgid=proc.pid,
+            transcript_path=tee_path_str,
+            station=str(slice_spec.get("station") or "linxi"),
+            launch_command=shlex.join(argv),
+            env=slice_env_vars,
+            metadata={"tee_log_path": tee_path_str} if tee_path_str else {},
+        )
+
+        prompt = initial_prompt if initial_prompt is not None else (slice_spec.get("initial_prompt") or slice_spec.get("prompt"))
+        if prompt:
+            self.send_turn(handle, str(prompt))
+        return handle
+
+    def _get_session(self, handle: SliceHandle) -> _ClaudeStreamSession:
+        sess = self._sessions.get(self._key(handle.run_id, handle.slice_id))
+        if sess is None:
+            raise DriverError(
+                "CLAUDE_STREAM_SESSION_NOT_FOUND",
+                f"No active ClaudeStreamJsonDriver session for {handle.run_id}/{handle.slice_id}",
+            )
+        return sess
+
+    def send_turn(self, handle: SliceHandle, prompt: str) -> dict[str, Any]:
+        if not prompt or not prompt.strip():
+            raise DriverError("EMPTY_PROMPT", "Claude stream-json user prompt must not be empty.")
+        sess = self._get_session(handle)
+        envelope: dict[str, Any] = {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": prompt,
+            },
+        }
+        if sess.session_id:
+            envelope["session_id"] = sess.session_id
+        self._write_ndjson(sess, envelope)
+        sess.turns_sent += 1
+        sess.awaiting_result = True
+        return {"submitted": True, "turn_index": sess.turns_sent, "session_id": sess.session_id}
+
+    def wait_turn(self, handle: SliceHandle, *, timeout_sec: float = 120.0) -> TurnResult:
+        sess = self._get_session(handle)
+        if not sess.awaiting_result:
+            return TurnResult(status="completed", exit_reason="NO_PENDING_TURN")
+
+        t0 = time.monotonic()
+        deadline = t0 + max(0.2, float(timeout_sec))
+        events: list[dict[str, Any]] = []
+        text_chunks: list[str] = []
+        detected_gateway_err: str | None = None
+        detected_safety_stop: str | None = None
+
+        while True:
+            try:
+                ev = self._read_event(sess, deadline)
+            except TimeoutError:
+                return TurnResult(
+                    status="timeout",
+                    exit_reason="CLAUDE_STREAM_JSON_TIMEOUT",
+                    output_tail="".join(text_chunks)[-1200:],
+                    transcript_events=events,
+                    elapsed_seconds=round(time.monotonic() - t0, 3),
+                )
+            except EOFError:
+                sess.awaiting_result = False
+                rc = sess.proc.poll()
+                stderr_tail = ""
+                if sess.proc.stderr is not None:
+                    try:
+                        stderr_tail = sess.proc.stderr.read().decode("utf-8", errors="replace").strip()[-600:]
+                    except OSError:
+                        stderr_tail = ""
+                combined_tail = ("\n".join(p for p in ("".join(text_chunks).strip(), stderr_tail) if p))[-1200:]
+                if rc in (-signal.SIGINT, -signal.SIGTERM, 130, 143):
+                    return TurnResult(
+                        status="interrupted",
+                        exit_reason=f"SIGNAL_EXIT_{rc}",
+                        output_tail=combined_tail,
+                        transcript_events=events,
+                        elapsed_seconds=round(time.monotonic() - t0, 3),
+                    )
+                if detected_gateway_err:
+                    return TurnResult(
+                        status="gateway_outage",
+                        exit_reason=detected_gateway_err,
+                        output_tail=combined_tail,
+                        gateway_error=detected_gateway_err,
+                        transcript_events=events,
+                        elapsed_seconds=round(time.monotonic() - t0, 3),
+                    )
+                return TurnResult(
+                    status="error" if rc not in (0, None) else "completed",
+                    exit_reason=f"EOF_RC_{rc}",
+                    output_tail=combined_tail,
+                    transcript_events=events,
+                    elapsed_seconds=round(time.monotonic() - t0, 3),
+                )
+
+            events.append(ev)
+            ev_type = str(ev.get("type") or "")
+            if isinstance(ev.get("session_id"), str) and ev["session_id"]:
+                sess.session_id = ev["session_id"]
+                handle.metadata["claude_session_id"] = sess.session_id
+
+            serialized = json.dumps(ev, ensure_ascii=False)
+            if ev_type in {"error", "api_error", "system", "result"} and (
+                ev.get("is_error") or ev_type in {"error", "api_error"}
+            ):
+                for code, pat in GATEWAY_OUTAGE_PATTERNS:
+                    if pat.search(serialized):
+                        detected_gateway_err = code
+                        break
+                for code, pat in SAFETY_STOP_PATTERNS:
+                    if pat.search(serialized):
+                        detected_safety_stop = code
+                        break
+
+            if ev_type == "assistant":
+                msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                content = msg_obj.get("content")
+                if isinstance(content, str):
+                    text_chunks.append(content)
+                elif isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                            text_chunks.append(block["text"])
+
+            if ev_type == "result":
+                sess.awaiting_result = False
+                res_text = ev.get("result")
+                if isinstance(res_text, str) and res_text and not text_chunks:
+                    text_chunks.append(res_text)
+                tail = "".join(text_chunks)[-1200:]
+                if ev.get("is_error"):
+                    if detected_gateway_err:
+                        return TurnResult(
+                            status="gateway_outage",
+                            exit_reason=f"STREAM_{detected_gateway_err}",
+                            output_tail=tail,
+                            gateway_error=detected_gateway_err,
+                            transcript_events=events,
+                            elapsed_seconds=round(time.monotonic() - t0, 3),
+                            raw=ev,
+                        )
+                    if detected_safety_stop:
+                        return TurnResult(
+                            status="safety_stop",
+                            exit_reason=detected_safety_stop,
+                            output_tail=tail,
+                            transcript_events=events,
+                            elapsed_seconds=round(time.monotonic() - t0, 3),
+                            raw=ev,
+                        )
+                    return TurnResult(
+                        status="error",
+                        exit_reason=str(ev.get("subtype") or "CLAUDE_RESULT_ERROR"),
+                        output_tail=tail,
+                        transcript_events=events,
+                        elapsed_seconds=round(time.monotonic() - t0, 3),
+                        raw=ev,
+                    )
+                return TurnResult(
+                    status="completed",
+                    exit_reason=str(ev.get("subtype") or "success"),
+                    output_tail=tail,
+                    transcript_events=events,
+                    elapsed_seconds=round(time.monotonic() - t0, 3),
+                    raw=ev,
+                )
+
+    def interrupt_slice(
+        self,
+        handle: SliceHandle,
+        *,
+        escalate_sigterm: bool = False,
+        grace_sec: float = 2.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        sess = self._sessions.get(self._key(handle.run_id, handle.slice_id))
+        sigint_sent = _kill_process_group(
+            handle.pgid,
+            handle.pid,
+            signal.SIGINT,
+            killpg_fn=self.killpg_fn,
+            kill_fn=self.kill_fn,
+        )
+        sigterm_sent = False
+        if escalate_sigterm and (handle.pgid or handle.pid):
+            deadline = time.monotonic() + max(0.05, grace_sec)
+            while time.monotonic() < deadline:
+                if sess is not None and sess.proc.poll() is not None:
+                    break
+                if not _pid_or_pgid_alive(handle.pgid, handle.pid):
+                    break
+                time.sleep(0.05)
+            if (sess is not None and sess.proc.poll() is None) or _pid_or_pgid_alive(handle.pgid, handle.pid):
+                sigterm_sent = _kill_process_group(
+                    handle.pgid,
+                    handle.pid,
+                    signal.SIGTERM,
+                    killpg_fn=self.killpg_fn,
+                    kill_fn=self.kill_fn,
+                )
+        return {
+            "interrupted": sigint_sent or sigterm_sent,
+            "sigint_sent": sigint_sent,
+            "sigterm_sent": sigterm_sent,
+        }
+
+    def teardown_slice(self, handle: SliceHandle, *, close_pane: bool = True) -> dict[str, Any]:
+        key = self._key(handle.run_id, handle.slice_id)
+        sess = self._sessions.pop(key, None)
+        if sess is None:
+            return {"terminated": False}
+        if sess.proc.stdin is not None:
+            try:
+                sess.proc.stdin.close()
+            except OSError:
+                pass
+        if sess.proc.poll() is None:
+            _kill_process_group(handle.pgid, handle.pid, signal.SIGINT, killpg_fn=self.killpg_fn, kill_fn=self.kill_fn)
+            try:
+                sess.proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(handle.pgid, handle.pid, signal.SIGTERM, killpg_fn=self.killpg_fn, kill_fn=self.kill_fn)
+                try:
+                    sess.proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    _kill_process_group(handle.pgid, handle.pid, signal.SIGKILL, killpg_fn=self.killpg_fn, kill_fn=self.kill_fn)
+                    sess.proc.wait(timeout=1.0)
+        for pipe in (sess.proc.stdout, sess.proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if sess.tee_handle is not None:
+            try:
+                sess.tee_handle.close()
+            except OSError:
+                pass
+        return {"terminated": True, "returncode": sess.proc.returncode}
+
+    def probe_gateway_health(
+        self,
+        stations: Sequence[tuple[str, int]] | None = None,
+        *,
+        timeout_sec: float = 0.5,
+    ) -> list[GatewayHealth]:
+        return probe_magpie_gateways(stations, timeout_sec=timeout_sec)
+
+
 def select_driver(slice_spec: dict[str, Any], **kwargs: Any) -> HarnessDriver:
     """Select the configured HarnessDriver implementation for `slice_spec`."""
     driver_name = str(slice_spec.get("driver") or "herdr").lower()
     if driver_name == "acp":
         return OptionalAcpStdioDriver()
+    if driver_name in {"claude_stream_json", "claude-stream-json", "stream_json"}:
+        return ClaudeStreamJsonDriver(**kwargs)
     if driver_name in {"local_cmd", "local", "subprocess"}:
         return LocalCommandDriver()
     if driver_name in {"codex_rpc", "codex-control"}:
