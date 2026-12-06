@@ -16,7 +16,7 @@ import uuid
 
 from resource_broker import Broker, ResourceBusy
 from word_owned_release import OwnedReleaseError
-from word_owned_worker import prepare_bound_export, run_prepared_export
+from word_owned_worker import prepare_bound_export, run_prepared_export, supports_measurement
 
 
 def run_worker(service, runtime, job):
@@ -70,6 +70,13 @@ def run_worker(service, runtime, job):
         checks.assertLessEqual(native['elapsed_ns'], marks['held_lower_bound_ns'])
         checks.assertLessEqual(marks['held_lower_bound_ns'], marks['enclosing_upper_bound_ns'])
     checks.assertIsNone(timing['physical_flock_duration_ns'])
+    if supports_measurement(runtime.word_lock):
+        checks.assertLessEqual(word['held_lower_bound_ns'], timing['physical_hold_lower_ns'])
+        checks.assertLessEqual(timing['physical_hold_lower_ns'], timing['physical_hold_upper_ns'])
+        checks.assertLessEqual(timing['physical_hold_upper_ns'], word['enclosing_upper_bound_ns'])
+    else:
+        checks.assertIsNone(timing['physical_hold_lower_ns'])
+        checks.assertIsNone(timing['physical_hold_upper_ns'])
     checks.assertEqual(timing['logical_reservation'], dict(ticket_id=lease['id'], duration_ns=None,
                                                         source='original_broker_required'))
     native_result = json.loads((Path(prepared['manifest']['path']).parent / 'native-closed.json').read_text())
