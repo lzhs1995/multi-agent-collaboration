@@ -19,7 +19,8 @@ import threading
 from typing import Any
 
 
-DEFAULT_PEAK_BYTES = 52_428_800  # 50 MB
+DEFAULT_PEAK_BYTES = 52_428_800  # 50 MB floor for one checkout estimate
+ALLOW_MISSING_DISK_GATE_ENV = "MAC_ORCH_ALLOW_MISSING_DISK_GATE"
 
 
 def default_disk_gate_bin() -> Path:
@@ -36,7 +37,7 @@ PORT_POOL_END = 18999
 SLICE_SPEC_FILENAME = ".orch-slice.json"
 CLAUDE_LOCAL_SETTINGS_REL = ".claude/settings.local.json"
 WRITE_BOUNDARY_GUARD_PATH = Path(__file__).resolve().with_name("write_boundary_guard.py")
-PRETOOL_MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
+PRETOOL_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash"
 LARGE_EMPIRICAL_SUFFIXES = (".dta", ".rds", ".sav", ".pdf")
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -183,6 +184,33 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any], mode: int = 0o644
         raise
 
 
+def disk_gate_missing_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return str(env.get(ALLOW_MISSING_DISK_GATE_ENV) or "").strip() == "1"
+
+
+def checkout_bytes(repo_root: str | os.PathLike[str], ref: str | None = None) -> int:
+    """Sum of blob sizes in `ref` (default HEAD): what one more checkout of this tree writes to disk."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-tree", "-r", "-l", "-z", ref or "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return 0
+    total = 0
+    for entry in proc.stdout.split("\0"):
+        meta = entry.split("\t", 1)[0].split()
+        if len(meta) == 4 and meta[1] == "blob" and meta[3].isdigit():
+            total += int(meta[3])
+    return total
+
+
+def checkout_peak_bytes(repo_root: str | os.PathLike[str], ref: str | None = None, copies: int = 1) -> int:
+    return max(DEFAULT_PEAK_BYTES, checkout_bytes(repo_root, ref)) * max(1, int(copies))
+
+
 def check_disk_gate(
     peak_bytes: int = DEFAULT_PEAK_BYTES,
     *,
@@ -194,7 +222,13 @@ def check_disk_gate(
         raise ValueError("peak_bytes must be non-negative")
     bin_path = default_disk_gate_bin() if disk_gate_bin is None else Path(disk_gate_bin)
     if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
-        return {"status": "SKIPPED_NO_BINARY", "peak_bytes": int(peak_bytes)}
+        # Fail closed: a missing gate must not silently admit writes below the 40 GB floor.
+        if disk_gate_missing_allowed():
+            return {"status": "SKIPPED_NO_BINARY", "peak_bytes": int(peak_bytes)}
+        raise WorkspaceIsolationError(
+            f"DISK_GATE_BINARY_MISSING: {bin_path} is not executable; set "
+            f"{ALLOW_MISSING_DISK_GATE_ENV}=1 only in isolated tests"
+        )
 
     exec_fn = runner or subprocess.run
     proc = exec_fn(
@@ -573,12 +607,15 @@ def create_slice(
             f"Unsupported isolation mode {mode!r}; expected 'git_worktree' or 'shared_dir_whitelist'"
         )
 
-    if enforce_disk_gate:
-        check_disk_gate(peak_bytes=peak_bytes, disk_gate_bin=disk_gate_bin, runner=disk_runner)
-
     resolved_root = Path(repo_root).expanduser().resolve()
     if not resolved_root.is_dir():
         raise WorkspaceIsolationError(f"Target root directory does not exist: {resolved_root}")
+
+    if enforce_disk_gate:
+        if mode == "git_worktree":
+            # A worktree writes the whole tracked tree, so the estimate follows the repo, not a constant.
+            peak_bytes = max(int(peak_bytes), checkout_bytes(resolved_root, base_ref))
+        check_disk_gate(peak_bytes=peak_bytes, disk_gate_bin=disk_gate_bin, runner=disk_runner)
 
     resolved_state = default_state_dir(state_dir)
     resolved_state.mkdir(parents=True, exist_ok=True)

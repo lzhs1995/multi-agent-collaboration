@@ -87,17 +87,18 @@ MOCK_ACP_AGENT_SCRIPT = textwrap.dedent(
                 "method": "session/request_permission",
                 "params": {
                     "sessionId": session_id,
-                    "path": target_path,
+                    "toolCall": {"toolCallId": "tc-1", "kind": "edit", "locations": [{"path": target_path}]},
                     "options": [
-                        {"optionId": "allow-once", "kind": "allow_once"},
-                        {"optionId": "reject-once", "kind": "reject_once"},
+                        {"optionId": "allow-always", "name": "Always", "kind": "allow_always"},
+                        {"optionId": "allow-once", "name": "Once", "kind": "allow_once"},
+                        {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
                     ],
                 },
             })
             perm_line = sys.stdin.readline().strip()
             perm_reply = json.loads(perm_line) if perm_line else {}
-            perm_res = perm_reply.get("result") or {}
-            decision = perm_res.get("decision", "unknown")
+            outcome = (perm_reply.get("result") or {}).get("outcome") or {}
+            decision = outcome.get("optionId") or outcome.get("outcome", "unknown")
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -177,7 +178,8 @@ class AcpStdioDriverTests(unittest.TestCase):
             self.assertEqual(handle.acp_session_id, "acp-sess-001")
             res = drv.wait_turn(handle, timeout_sec=10.0)
             self.assertEqual(res.status, "completed")
-            self.assertIn("chunk-1:perm=allow", res.output_tail)
+            # R3-A4: only allow_once is ever selected, never allow_always.
+            self.assertIn("chunk-1:perm=allow-once", res.output_tail)
             self.assertEqual(len(res.permission_decisions), 1)
             self.assertTrue(res.permission_decisions[0]["decision"]["approved"])
         finally:
@@ -200,7 +202,7 @@ class AcpStdioDriverTests(unittest.TestCase):
         try:
             res = drv.wait_turn(handle, timeout_sec=10.0)
             self.assertEqual(res.status, "completed")
-            self.assertIn("perm=deny", res.output_tail)
+            self.assertIn("perm=reject-once", res.output_tail)
             self.assertEqual(len(res.permission_decisions), 1)
             self.assertFalse(res.permission_decisions[0]["decision"]["approved"])
             self.assertEqual(
@@ -319,10 +321,16 @@ class HerdrAndControlDriversTests(unittest.TestCase):
         banner_screen = f"Auto mode enabled (Press Esc to dismiss)\n{footer}\n"
         clean_empty_screen = "\n".join((border, ">", border, footer))
         read_counter = {"n": 0}
+        agent_names: dict[str, str] = {}
 
         def fake_runner(argv, **kwargs):
             calls.append(list(argv))
             sub = argv[3:]  # [herdr, --session, S, ...]
+            if sub[:2] == ["agent", "rename"]:
+                agent_names[sub[2]] = sub[3]
+            if sub[:2] == ["agent", "list"]:
+                agents = [{"pane_id": p, "name": n} for p, n in agent_names.items()]
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"result": {"agents": agents}}), stderr="")
             if sub[:2] == ["tab", "create"]:
                 return subprocess.CompletedProcess(
                     argv,
@@ -382,6 +390,14 @@ class HerdrAndControlDriversTests(unittest.TestCase):
         self.assertTrue(int_res["interrupted"])
         self.assertTrue(int_res["herdr_ctrl_c"])
         self.assertIn((42424, int(signal.SIGINT)), signals_sent)
+
+        # R3-B1: an empty composer in a pane now owned by another agent name gets no keys or signals.
+        agent_names["w1:p9"] = "someone-else"
+        before = len(calls)
+        moved = drv.interrupt_slice(handle, escalate_sigterm=False)
+        self.assertFalse(moved["interrupted"])
+        self.assertEqual(moved["reason"], "PANE_IDENTITY_MISMATCH")
+        self.assertFalse(any(c[3:5] == ["pane", "send-keys"] for c in calls[before:]))
 
     def test_gateway_probe_and_transcript_watcher(self) -> None:
         class FakeResp:
@@ -821,20 +837,39 @@ class MacOrchCliTests(unittest.TestCase):
         self.assertEqual(rc_dry, 0)
         self.assertEqual(json.loads(dry_out)["status"], "DRY_RUN_OK")
 
-        rc_up, up_out, _ = self._run_cli(
-            "up", "--spec", str(spec_file), "--no-merge", "--skip-disk-gate", "--json"
-        )
-        self.assertEqual(rc_up, 0)
-        self.assertEqual(json.loads(up_out)["status"], "ready_to_merge")
+        # R3-B4: --skip-disk-gate is refused outside the explicit test switch.
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MAC_ORCH_ALLOW_MISSING_DISK_GATE", None)
+            rc_skip, _, skip_err = self._run_cli(
+                "up", "--spec", str(spec_file), "--no-merge", "--skip-disk-gate", "--json"
+            )
+        self.assertEqual(rc_skip, 2)
+        self.assertIn("SKIP_DISK_GATE_TEST_ONLY", skip_err)
 
-        rc_m, m_out, _ = self._run_cli("merge", "--run", "cli-run-01")
+        gate_env = {
+            "MAC_ORCH_ALLOW_MISSING_DISK_GATE": "1",
+            "MAC_ORCH_DISK_GATE_BIN": str(self.base / "no-such-agent-goal-disk"),
+        }
+        with unittest.mock.patch.dict(os.environ, gate_env):
+            rc_up, up_out, _ = self._run_cli(
+                "up", "--spec", str(spec_file), "--no-merge", "--skip-disk-gate", "--json"
+            )
+            self.assertEqual(rc_up, 0)
+            self.assertEqual(json.loads(up_out)["status"], "ready_to_merge")
+
+            rc_m, m_out, _ = self._run_cli("merge", "--run", "cli-run-01")
         self.assertEqual(rc_m, 0)
         self.assertEqual(json.loads(m_out)["status"], "done")
         self.assertEqual((self.repo / "cli_out.txt").read_text(encoding="utf-8").strip(), "ok")
+        # R3-B4: the detached `_integration` checkout is removed when the merge run finishes.
+        self.assertFalse((self.repo / ".worktrees" / "cli-run-01" / "_integration").exists())
 
         rc_rb, rb_out, _ = self._run_cli("rollback-info")
         self.assertEqual(rc_rb, 0)
         self.assertIn("rollback_to_v052.py --apply", rb_out)
+        # R3-A10: the queue-db restore is listed only as a warned, non-default command.
+        self.assertIn("不推荐", rb_out)
+        self.assertLess(rb_out.index("不推荐"), rb_out.index("--restore-queue-db"))
 
         rc_top, top_out, _ = self._run_cli("top", "--iterations", "1", "--interval", "0.05")
         self.assertEqual(rc_top, 0)
@@ -846,6 +881,7 @@ class MacOrchCliTests(unittest.TestCase):
 
     def test_codex_control_driver_mock_rpc_and_socket_mode_check(self) -> None:
         calls: list[tuple[str, dict]] = []
+        polls = {"n": 0}
 
         class FakeDaemonRPC:
             def __init__(self, socket_path=None, timeout=20.0):
@@ -859,24 +895,39 @@ class MacOrchCliTests(unittest.TestCase):
 
             def request(self, method: str, params=None):
                 calls.append((method, dict(params or {})))
+                # Shapes follow codex-rs app-server-protocol v2 (ThreadStartResponse / TurnStartResponse).
                 if method == "thread/start":
-                    return {"threadId": "thr-001"}
-                return {"ok": True}
+                    return {"thread": {"id": "thr-001", "path": "", "status": {"type": "idle"}}}
+                if method == "turn/start":
+                    return {"turn": {"id": "turn-1", "status": "inProgress"}}
+                if method == "thread/turns/list":
+                    polls["n"] += 1
+                    status = "inProgress" if polls["n"] == 1 else "completed"
+                    return {"data": [{"id": "turn-1", "status": status}]}
+                return {}
 
         sock_path = self.base / "missing.sock"
         self.assertFalse(drivers.CodexControlDriver.is_socket_available(sock_path))
 
-        drv = drivers.CodexControlDriver(socket_path=sock_path, rpc_factory=FakeDaemonRPC)
+        drv = drivers.CodexControlDriver(socket_path=sock_path, rpc_factory=FakeDaemonRPC, sleep_fn=lambda _: None)
         with unittest.mock.patch.object(drivers.CodexControlDriver, "is_socket_available", return_value=True):
             handle = drv.spawn_slice(
                 {"run_id": "r-rpc", "slice_id": "s-rpc", "cwd": str(self.repo)},
                 initial_prompt="Inspect schema mismatch_fixture",
             )
+            self.assertEqual(handle.rpc_thread_id, "thr-001")
             res = drv.wait_turn(handle, timeout_sec=5.0)
+            # R3-A3: an inProgress turn is not "completed"; the driver polls until the turn settles.
             self.assertEqual(res.status, "completed")
+            self.assertEqual(polls["n"], 2)
             int_res = drv.interrupt_slice(handle)
             self.assertTrue(int_res["interrupted"])
-        self.assertEqual([m for m, _ in calls], ["thread/start", "turn/start", "thread/read", "turn/interrupt"])
+        self.assertEqual(
+            [m for m, _ in calls],
+            ["thread/start", "turn/start", "thread/turns/list", "thread/turns/list", "turn/interrupt"],
+        )
+        self.assertEqual(calls[1][1]["threadId"], "thr-001")
+        self.assertEqual(calls[-1][1], {"threadId": "thr-001", "turnId": "turn-1"})
 
 
 class R2HardeningDriversAndStreamJsonTests(unittest.TestCase):
@@ -1127,7 +1178,28 @@ class R2HardeningDriversAndStreamJsonTests(unittest.TestCase):
         preserved = drv.interrupt_slice(handle, force=False)
         self.assertFalse(preserved["interrupted"])
         self.assertTrue(preserved["draft_preserved"])
-        self.assertEqual(preserved["reason"], "COMPOSER_DRAFT_PRESERVED")
+        self.assertEqual(preserved["reason"], "COMPOSER_NOT_EMPTY")
+        self.assertEqual(signals, [])
+        self.assertFalse(any(c[3:5] == ["pane", "send-keys"] for c in calls))
+
+        # 1b) R3-B1: a failed screen read (check-draft unknown) is not an empty composer either
+        def runner_read_fails(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[3:5] == ["pane", "read"]:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="read failed")
+            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
+
+        drv_unknown = drivers.HerdrNativeDriver(
+            herdr_bin="/mock/herdr",
+            mg_bin="mg",
+            runner=runner_read_fails,
+            sleep_fn=lambda _: None,
+            killpg_fn=lambda pgid, sig: signals.append((pgid, int(sig))),
+        )
+        unknown = drv_unknown.interrupt_slice(handle, force=False)
+        self.assertFalse(unknown["interrupted"])
+        self.assertEqual(unknown["reason"], "COMPOSER_NOT_EMPTY")
+        self.assertEqual(unknown["compose_report"]["compose_state"], "unknown")
         self.assertEqual(signals, [])
         self.assertFalse(any(c[3:5] == ["pane", "send-keys"] for c in calls))
 

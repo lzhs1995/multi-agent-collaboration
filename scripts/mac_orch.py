@@ -55,6 +55,10 @@ def resolve_rollback_dir() -> Path:
 
 ROLLBACK_DIR = resolve_rollback_dir()
 ROLLBACK_SCRIPT = ROLLBACK_DIR / "rollback_to_v052.py"
+QUEUE_DB_RESTORE_WARNING_ZH = (
+    "警告：--restore-queue-db 会用 2026-12-05 15:13 的快照整库覆盖现役 queue.sqlite3，"
+    "此后所有票据（含在途租约与排队票）都会丢失；只在人工核对两库差异后使用。"
+)
 ROLLBACK_README = ROLLBACK_DIR / "README-ROLLBACK.md"
 
 STATION_SHORT_LABELS: dict[str, str] = {
@@ -812,6 +816,19 @@ def cmd_up(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "ERROR", "reason": f"Spec file not found: {spec_path}"}, ensure_ascii=False), file=sys.stderr)
         return 2
     raw_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if args.skip_disk_gate and not workspace_isolator.disk_gate_missing_allowed():
+        print(
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "reason": "SKIP_DISK_GATE_TEST_ONLY",
+                    "detail": f"--skip-disk-gate requires {workspace_isolator.ALLOW_MISSING_DISK_GATE_ENV}=1 (isolated tests only)",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
     eng = engine.OrchestratorEngine(
         state_dir=args.state_dir,
         broker_root=args.broker_root,
@@ -860,7 +877,10 @@ def cmd_rollback_info(args: argparse.Namespace) -> int:
         "commands": {
             "check_only": f"{rb_script} --check",
             "apply_one_command": f"{rb_script} --apply",
+        },
+        "not_recommended": {
             "apply_with_queue_db": f"{rb_script} --apply --restore-queue-db",
+            "warning_zh": QUEUE_DB_RESTORE_WARNING_ZH,
         },
     }
     if args.json:
@@ -870,15 +890,15 @@ def cmd_rollback_info(args: argparse.Namespace) -> int:
     rows = [
         ["1. 只读核验快照与差异", "校验 v0.5.2 快照 SHA256", "rollback_to_v052.py --check"],
         ["2. 一键原子回滚 v0.5.2", "恢复全部入口/配置/软链", "rollback_to_v052.py --apply"],
-        ["3. 含队列库完整回滚", "额外恢复备份版 queue.sqlite3", "rollback_to_v052.py --apply --restore-queue-db"],
     ]
     print("【mac-orch -> v0.5.2 脱离黑箱一键回滚入口】")
     print(render_unicode_table(["步骤", "作用", "参数摘要"], rows, max_col_widths=[26, 28, 48]))
     print("\n直接复制执行的完整绝对路径命令：")
     print(f"  1. {rb_script} --check")
     print(f"  2. {rb_script} --apply")
-    print(f"  3. {rb_script} --apply --restore-queue-db")
-    print(f"回滚说明文档：{rb_readme}")
+    print(f"\n不推荐：{rb_script} --apply --restore-queue-db")
+    print(f"  {QUEUE_DB_RESTORE_WARNING_ZH}")
+    print(f"回滚说明文档：{rb_readme}（该脚本在仓库之外，未随本 PR 审查）")
     return 0
 
 

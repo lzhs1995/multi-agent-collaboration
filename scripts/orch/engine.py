@@ -49,6 +49,7 @@ WORKFLOW_STAGES: tuple[str, ...] = (
     "done",
 )
 TERMINAL_HALT_STATES: frozenset[str] = frozenset({"blocked", "failed", "interrupted"})
+TERMINAL_SLICE_STAGES: frozenset[str] = TERMINAL_HALT_STATES | {"done"}
 DRIVER_REGISTRY: dict[str, Callable[..., drivers.HarnessDriver]] = {
     "herdr": drivers.HerdrNativeDriver,
     "claude_stream_json": drivers.ClaudeStreamJsonDriver,
@@ -71,6 +72,49 @@ class EngineError(RuntimeError):
         self.code = code
         self.message = message
         self.details = details
+
+
+def _changed_paths_outside(
+    worktree_path: Path, writable_paths: Sequence[str], managed: Sequence[str]
+) -> list[str]:
+    """Return changed or untracked paths that fall outside `writable_paths` (orchestrator files excluded)."""
+    proc = subprocess.run(
+        [
+            "git", "-C", str(worktree_path), "-c", "core.excludesFile=/dev/null",
+            "status", "--porcelain", "-z", "--untracked-files=all",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    entries = proc.stdout.split("\0")
+    paths: list[str] = []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        paths.append(path)
+        if "R" in code or "C" in code:
+            paths.append(entries[i])  # rename/copy source path follows as its own field
+            i += 1
+
+    def _under(path: str, roots: Sequence[str]) -> bool:
+        for root in roots:
+            r = str(root).strip().strip("/")
+            if r in ("", ".") or path == r or path.startswith(r + "/"):
+                return True
+        return False
+
+    allowed: list[str] = []
+    for p in writable_paths:
+        try:
+            allowed.append(str(Path(p).relative_to(worktree_path)) if Path(p).is_absolute() else str(p))
+        except ValueError:
+            continue  # absolute path outside the worktree cannot cover a worktree file
+    return sorted({p for p in paths if p and not _under(p, managed) and not _under(p, allowed)})
 
 
 def _utc_now() -> str:
@@ -98,7 +142,7 @@ def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, 0o600)  # STATE.json holds ACTIVE ticket tokens (R3-A9)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -273,7 +317,14 @@ class OrchestratorEngine:
         from orch import merge_queue
 
         mq_cls = merge_queue.MergeQueue
-        kwargs = _filter_supported_kwargs(mq_cls.__init__, {"state_dir": self.state_dir})
+        kwargs = _filter_supported_kwargs(
+            mq_cls.__init__,
+            {
+                "state_dir": self.state_dir,
+                "enforce_disk_gate": self.enforce_disk_gate,
+                "disk_gate_bin": self.isolator.disk_gate_bin,
+            },
+        )
         if "state_dir" in kwargs:
             return mq_cls(**kwargs)
         return mq_cls(self.state_dir)
@@ -501,15 +552,21 @@ class OrchestratorEngine:
                     except Exception:
                         ticket = req_row
 
-                acquired.append(dict(ticket))
+                acquired.append(
+                    {**dict(ticket), "task_id": task_id, "workspace_uuid": ws_uuid, "surface_uuid": sf_uuid}
+                )
                 if ticket.get("status") != "ACTIVE":
                     pos = ticket.get("position", 1)
                     holder = ticket.get("holder_pane_id") or ticket.get("holder_task_id") or "其他任务"
                     held_sec = int(float(ticket.get("held_seconds") or 0))
                     blocker_zh = (
-                        f"等待共享锁 {res_name}（排队第 {pos} 位，当前持有者 {holder} 已占用 {held_sec}s）"
+                        f"资源 {res_name} 被占用（排队第 {pos} 位，当前持有者 {holder} 已占用 {held_sec}s），"
+                        "本次不排队，已撤回排队票并释放已拿到的锁"
                     )
-                    return False, acquired, blocker_zh
+                    # mac-orch up 不会留下来等锁：留下的 WAITING 票会挡住 v0.5.2 grant 的 FIFO 队首。
+                    broker.db.close()
+                    self._release_slice_resources(acquired)
+                    return False, [], blocker_zh
 
             return True, acquired, ""
         finally:
@@ -529,6 +586,13 @@ class OrchestratorEngine:
             for t in tickets:
                 tid = t.get("id")
                 tok = t.get("token")
+                if tid and t.get("status") == "WAITING" and t.get("task_id"):
+                    # Withdraw our own queued ticket with the exact v0.5.2 owner triple.
+                    try:
+                        broker.withdraw(tid, t["task_id"], t.get("workspace_uuid"), t.get("surface_uuid"))
+                    except Exception:
+                        pass
+                    continue
                 if not tid or t.get("status") != "ACTIVE" or not tok:
                     continue
                 proof_dict = {"pending": False, "own_processes_empty": True}
@@ -604,6 +668,20 @@ class OrchestratorEngine:
             return head.stdout.strip() if head.returncode == 0 else None
 
         if writable_paths and list(writable_paths) != ["."]:
+            managed = (
+                workspace_isolator.SLICE_SPEC_FILENAME,
+                workspace_isolator.CLAUDE_LOCAL_SETTINGS_REL,
+                ".worktrees",
+                *shared_links.keys(),
+            )
+            outside = _changed_paths_outside(worktree_path, writable_paths, managed)
+            if outside:
+                # Never sweep out-of-boundary edits into the slice commit (R3-A1); fail the slice instead.
+                raise EngineError(
+                    "OUT_OF_BOUNDARY_DIRTY_FILES",
+                    ", ".join(outside[:10]) + (" …" if len(outside) > 10 else ""),
+                    paths=outside,
+                )
             existing_targets = [
                 p for p in writable_paths if (worktree_path / p).exists() or Path(p).is_absolute()
             ]
@@ -613,7 +691,6 @@ class OrchestratorEngine:
                     check=False,
                     capture_output=True,
                 )
-            subprocess.run([*git_base, "add", "-u"], check=False, capture_output=True)
         else:
             subprocess.run([*git_base, "add", "-A"], check=False, capture_output=True)
 
@@ -745,6 +822,9 @@ class OrchestratorEngine:
         # 2. Acquire declared shared runtime resources (queue without crashing if busy)
         all_granted, tickets, blocker_zh = self._acquire_slice_resources(run_id, slice_plan)
         if not all_granted:
+            workspace_isolator.release_port(
+                iso_spec.port, run_id=run_id, slice_id=sid, state_dir=self.state_dir
+            )
             self._update_slice_state(
                 run_id,
                 sid,
@@ -768,6 +848,7 @@ class OrchestratorEngine:
             "worktree_path": iso_spec.worktree_path,
             "port": iso_spec.port,
             "slice_spec_path": iso_spec.spec_path,
+            "prompt_dir": str(self.store.run_dir(run_id)),
             "env": s_env,
         }
 
@@ -971,13 +1052,25 @@ class OrchestratorEngine:
             self._update_slice_state(run_id, sid, gate_returncode=0, gate_output_tail=gate_tail)
 
         if slice_plan["mode"] == "git_worktree" and slice_plan.get("auto_commit_slice", True):
-            head_sha = self._auto_commit_slice_if_needed(
-                wt_path,
-                sid,
-                run_id,
-                slice_plan.get("shared_readonly_links") or {},
-                writable_paths=slice_plan.get("writable_paths"),
-            )
+            try:
+                head_sha = self._auto_commit_slice_if_needed(
+                    wt_path,
+                    sid,
+                    run_id,
+                    slice_plan.get("shared_readonly_links") or {},
+                    writable_paths=slice_plan.get("writable_paths"),
+                )
+            except EngineError as exc:
+                self._update_slice_state(
+                    run_id,
+                    sid,
+                    stage="failed",
+                    status="failed",
+                    failure_code=exc.code,
+                    out_of_boundary_files=exc.details.get("paths", []),
+                    blocker_zh=f"切片改动越出 writable_paths，未提交：{exc.message}",
+                )
+                return self.store.load(run_id)["slices"][sid]
             self._update_slice_state(run_id, sid, verified_head_sha=head_sha)
 
         # 5. Stage `blind_review` (optional, strictly original goal + git diff only)
@@ -1085,6 +1178,25 @@ class OrchestratorEngine:
         }
         self.store.save(run_id, initial_state)
 
+        # Run-level disk admission: every git slice checkout plus the merge `_integration` checkout.
+        git_slice_count = sum(1 for s in plan["slices"] if s["mode"] == "git_worktree")
+        if self.enforce_disk_gate and git_slice_count:
+            copies = git_slice_count + (1 if should_merge else 0)
+            peak = workspace_isolator.checkout_peak_bytes(plan["repo_root"], plan["base_branch"] or None, copies)
+            try:
+                gate = workspace_isolator.check_disk_gate(peak_bytes=peak, disk_gate_bin=self.isolator.disk_gate_bin)
+            except Exception as exc:
+                return self.store.mutate(
+                    run_id,
+                    lambda d: d.update(
+                        stage="failed",
+                        status="failed",
+                        failure_code="DISK_GATE_DENIED",
+                        blocker_zh=f"磁盘准入未通过（{copies} 份检出，峰值 {peak} 字节）：{exc}",
+                    ),
+                )
+            self.store.mutate(run_id, lambda d: d.update(disk_gate={"peak_bytes": peak, "copies": copies, **gate}))
+
         # Transition run into `implement`
         self.store.mutate(run_id, lambda d: d.update(stage="implement", status="running"))
 
@@ -1103,6 +1215,12 @@ class OrchestratorEngine:
 
         post_impl = self.store.load(run_id)
         slice_docs = list(post_impl.get("slices", {}).values())
+        for s in slice_docs:
+            # Slices that will not reach the merge queue give their port lease back now.
+            if s.get("status") in TERMINAL_HALT_STATES | {"waiting_resource"}:
+                workspace_isolator.release_port(
+                    s.get("port"), run_id=run_id, slice_id=s.get("slice_id"), state_dir=self.state_dir
+                )
 
         if any(s.get("status") == "interrupted" for s in slice_docs) or post_impl.get("status") == "interrupted":
             return self.store.mutate(
@@ -1190,7 +1308,11 @@ class OrchestratorEngine:
                 mq.enqueue(**enq_kwargs)
 
             pa_kwargs = _filter_supported_kwargs(mq.process_all, {"run_id": run_id})
-            raw_results = mq.process_all(**pa_kwargs)
+            try:
+                raw_results = mq.process_all(**pa_kwargs)
+            finally:
+                if hasattr(mq, "remove_integration_worktree"):
+                    mq.remove_integration_worktree(repo_root, run_id)
             if isinstance(raw_results, dict):
                 result_items = raw_results.get("results") or raw_results.get("items") or []
             elif isinstance(raw_results, list):
@@ -1246,6 +1368,9 @@ class OrchestratorEngine:
                         blocker_zh=zh,
                     )
                 else:
+                    workspace_isolator.release_port(
+                        s.get("port"), run_id=run_id, slice_id=sid, state_dir=self.state_dir
+                    )
                     self._update_slice_state(
                         run_id,
                         sid,
@@ -1283,6 +1408,20 @@ class OrchestratorEngine:
             lambda d: d.update(stage="blocked", status="blocked", blocker_zh=reasons),
         )
 
+    @staticmethod
+    def _disarm_reused_pid(handle: drivers.SliceHandle) -> str:
+        """Drop pid/pgid from a STATE-restored handle unless the live process start time still matches."""
+        target = handle.pgid or handle.pid
+        if not target:
+            return "NO_PROCESS"
+        expected = str((handle.metadata or {}).get("proc_fingerprint") or "")
+        current = drivers.process_fingerprint(target)
+        if expected and current == expected:
+            return "MATCHED"
+        handle.pid = None
+        handle.pgid = None
+        return "GONE" if not current else ("UNRECORDED_SKIPPED" if not expected else "PID_REUSED_SKIPPED")
+
     def interrupt_run(self, run_id: str, *, slice_id: str | None = None) -> dict[str, Any]:
         """Deterministically interrupt a single slice or all active slices in `run_id`."""
         state = self.store.load(run_id)
@@ -1294,7 +1433,9 @@ class OrchestratorEngine:
             if sid not in slices_map:
                 raise EngineError("SLICE_NOT_FOUND", f"Slice '{sid}' not found in run '{run_id}'.")
             sdoc = slices_map[sid]
-            if sdoc.get("stage") == "done":
+            if sdoc.get("stage") in TERMINAL_SLICE_STAGES or sdoc.get("status") in TERMINAL_SLICE_STAGES:
+                # Finished slices get no keys or signals; only leftover tickets are settled.
+                self._release_slice_resources(sdoc.get("resource_tickets") or [])
                 continue
 
             drv_key = f"{run_id}::{sid}"
@@ -1305,12 +1446,14 @@ class OrchestratorEngine:
                     {"driver": sdoc.get("driver", "herdr"), "agent_kind": sdoc.get("agent_kind", "codex")}
                 )
 
+            receipt: dict[str, Any] = {}
             if isinstance(sdoc.get("handle"), dict):
                 handle = drivers.SliceHandle.from_dict(sdoc["handle"])
+                receipt["process_identity"] = self._disarm_reused_pid(handle)
                 try:
-                    drv.interrupt_slice(handle, escalate_sigterm=True, grace_sec=1.0)
-                except Exception:
-                    pass
+                    receipt["interrupt"] = drv.interrupt_slice(handle, escalate_sigterm=True, grace_sec=1.0)
+                except Exception as exc:
+                    receipt["interrupt_error"] = str(exc)
 
             self._release_slice_resources(sdoc.get("resource_tickets") or [])
             self._update_slice_state(
@@ -1320,6 +1463,7 @@ class OrchestratorEngine:
                 status="interrupted",
                 failure_code="HUMAN_INTERRUPT",
                 blocker_zh="人工执行 mac-orch interrupt 中断",
+                interrupt_receipt=receipt,
             )
             interrupted_slices.append(sid)
 

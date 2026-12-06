@@ -629,18 +629,51 @@ sys.exit(0)
         )
         self.assertEqual(tty_auth["force_auth_mode"], "interactive_tty_confirm")
 
-        # 2) Signed disposition file with exact 12-col original_row_sha256 unlocks cleanly; wrong sha fails
+        # 2) R3-B2: a disposition file alone never authorizes --force, because any agent can write one.
+        good_disp = _signed_disposition(self.root, raw_row)
+        with self.assertRaisesRegex(ResourceBusy, "FORCE_REQUIRES_HUMAN_CONFIRMATION"):
+            self.b.unlock("rstudio-clauder:default", force=True, disposition_path=good_disp)
+        self.assertEqual(self.b.get(lease["id"])["status"], "ACTIVE")
+        for env_key in ("HERDR_ENV", "CLAUDECODE"):
+            with self.assertRaisesRegex(ResourceBusy, "FORCE_REQUIRES_HUMAN_CONFIRMATION"):
+                _verify_human_force_authorization(
+                    raw_row,
+                    disposition_path=good_disp,
+                    input_fn=lambda _: f"CONFIRM {raw_row['id'][:8]}",
+                    environ={env_key: "1"},
+                    stdin=FakeTty(),
+                    stdout=FakeTty(),
+                )
         bad_disp = self.root / "bad-disp.json"
         bad_disp.write_text(
             json.dumps({"approved_by_human": True, "ticket_id": raw_row["id"], "original_row_sha256": "0" * 64}),
             encoding="utf-8",
         )
         with self.assertRaisesRegex(ResourceBusy, "FORCE_REQUIRES_HUMAN_CONFIRMATION"):
-            self.b.unlock("rstudio-clauder:default", force=True, disposition_path=bad_disp)
+            _verify_human_force_authorization(
+                raw_row,
+                disposition_path=bad_disp,
+                input_fn=lambda _: f"CONFIRM {raw_row['id'][:8]}",
+                environ={},
+                stdin=FakeTty(),
+                stdout=FakeTty(),
+            )
 
-        good_disp = _signed_disposition(self.root, raw_row)
-        unlocked = self.b.unlock("rstudio-clauder:default", force=True, disposition_path=good_disp)
+        # A human on a clean terminal still types CONFIRM; the matching disposition is kept as evidence.
+        clean_env = {k: v for k, v in os.environ.items() if k not in AGENT_FORCE_BLOCK_ENV_VARS}
+        with patch.dict(os.environ, clean_env, clear=True), patch.object(sys, "stdin", FakeTty()), patch.object(
+            sys, "stdout", FakeTty()
+        ):
+            unlocked = self.b.unlock(
+                "rstudio-clauder:default",
+                force=True,
+                disposition_path=good_disp,
+                input_fn=lambda _: f"CONFIRM {raw_row['id'][:8]}",
+            )
         self.assertEqual(unlocked["unlocked"]["status"], "RECLAIMED_STALE")
+        proof = json.loads(unlocked["unlocked"]["release_proof"])
+        self.assertEqual(proof["force_auth"]["force_auth_mode"], "interactive_tty_confirm")
+        self.assertEqual(proof["force_auth"]["disposition_path"], str(good_disp.resolve()))
 
         # 3) Non-TTY mac-orch top without --iterations runs exactly 1 frame and returns 0 without hanging
         top_out = io.StringIO()

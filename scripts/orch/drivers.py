@@ -31,6 +31,7 @@ import signal
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 from typing import Any, Callable, IO, Protocol, Sequence, runtime_checkable
 import urllib.error
@@ -504,6 +505,25 @@ def _kill_process_group(
     return False
 
 
+def process_fingerprint(pid: int | None, *, runner: Callable[..., Any] = subprocess.run) -> str:
+    """Return the `ps -o lstart=` start time of `pid` ("" when gone or unreadable); detects PID reuse."""
+    if not pid or int(pid) <= 1:
+        return ""
+    try:
+        proc = runner(
+            ["/bin/ps", "-o", "lstart=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return " ".join((proc.stdout or "").split())
+
+
 def _pid_or_pgid_alive(pgid: int | None, pid: int | None) -> bool:
     if pgid and pgid > 1:
         try:
@@ -692,11 +712,15 @@ class HerdrNativeDriver:
                 return inline_cmd
 
             # Avoid macOS canonical PTY 1024-byte line limit on `herdr pane run`.
-            target_dir = Path(prompt_file_dir or slice_spec.get("cwd") or "/tmp")
+            # The prompt file lives in the run state dir, never in the git worktree (R3-B5).
+            raw_dir = prompt_file_dir or slice_spec.get("prompt_dir")
+            target_dir = Path(raw_dir) if raw_dir else Path(tempfile.mkdtemp(prefix="mac-orch-prompt-"))
             target_dir.mkdir(parents=True, exist_ok=True)
             slice_id = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(slice_spec.get("slice_id") or "slice"))
             prompt_path = target_dir / f".orch-prompt-{slice_id}.txt"
-            prompt_path.write_text(prompt_text, encoding="utf-8")
+            fd = os.open(prompt_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(prompt_text)
             return f'{shlex.join(base_parts)} "$(cat {shlex.quote(str(prompt_path))})"'
 
         if kind == "claude":
@@ -884,7 +908,6 @@ class HerdrNativeDriver:
         launch_cmd = self.build_launch_command(
             slice_spec,
             initial_prompt=str(prompt_to_send) if prompt_to_send is not None else None,
-            prompt_file_dir=cwd,
         )
         self._herdr_json(session, ["pane", "run", pane_id, launch_cmd])
 
@@ -1103,6 +1126,24 @@ class HerdrNativeDriver:
                 elapsed_seconds=round(time.monotonic() - t0, 3),
             )
 
+    def _pane_identity(self, handle: SliceHandle) -> dict[str, Any]:
+        """Live `herdr agent list` check that `handle.pane_id` still runs this slice's named agent."""
+        if not handle.agent_name:
+            return {"matches": False, "reason": "HANDLE_HAS_NO_AGENT_NAME"}
+        try:
+            agents = self._herdr_json(handle.herdr_session, ["agent", "list"]).get("result", {}).get("agents") or []
+        except (DriverError, OSError, subprocess.SubprocessError) as exc:
+            return {"matches": False, "reason": f"AGENT_LIST_UNAVAILABLE:{exc}"}
+        row = next((a for a in agents if isinstance(a, dict) and a.get("pane_id") == handle.pane_id), None)
+        if row is None:
+            return {"matches": False, "reason": "PANE_NOT_FOUND"}
+        live_name = str(row.get("name") or "")
+        return {
+            "matches": live_name == handle.agent_name,
+            "reason": "OK" if live_name == handle.agent_name else "AGENT_NAME_CHANGED",
+            "live_agent_name": live_name,
+        }
+
     def interrupt_slice(
         self,
         handle: SliceHandle,
@@ -1111,21 +1152,28 @@ class HerdrNativeDriver:
         grace_sec: float = 2.0,
         force: bool = False,
     ) -> dict[str, Any]:
-        """Deterministic interrupt via Herdr C-c + OS SIGINT; preserves unsubmitted human drafts unless `force=True`."""
+        """Deterministic interrupt via Herdr C-c + OS SIGINT.
+
+        Without `force=True`, C-c is sent only when check-draft reports `empty` and the pane still carries
+        this slice's agent name; `draft` and `unknown` both keep the pane untouched (`unknown` is never empty).
+        """
         draft_report: dict[str, Any] | None = None
         if handle.herdr_session and handle.pane_id and not force:
             draft_report = herdr_roster.check_pane_compose_draft(
                 self.herdr_bin, handle.herdr_session, handle.pane_id, runner=self.runner
             )
-            if draft_report.get("compose_state") == "draft":
+            compose_state = draft_report.get("compose_state")
+            identity = self._pane_identity(handle) if compose_state == "empty" else {}
+            if compose_state != "empty" or not identity.get("matches"):
                 return {
                     "interrupted": False,
                     "herdr_ctrl_c": False,
                     "sigint_sent": False,
                     "sigterm_sent": False,
-                    "draft_preserved": True,
-                    "reason": "COMPOSER_DRAFT_PRESERVED",
+                    "draft_preserved": compose_state != "empty",
+                    "reason": "COMPOSER_NOT_EMPTY" if compose_state != "empty" else "PANE_IDENTITY_MISMATCH",
                     "compose_report": draft_report,
+                    "pane_identity": identity,
                 }
 
         sent_keys = False
@@ -1194,11 +1242,15 @@ class CodexControlDriver:
         timeout: float = 20.0,
         rpc_factory: Callable[..., Any] = cmux_codex_rpc.DaemonRPC,
         transcript_watcher: TranscriptHealthWatcher | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        poll_interval: float = 1.0,
     ):
         self.socket_path = Path(socket_path)
         self.timeout = float(timeout)
         self.rpc_factory = rpc_factory
         self.watcher = transcript_watcher or TranscriptHealthWatcher()
+        self.sleep_fn = sleep_fn
+        self.poll_interval = float(poll_interval)
 
     @classmethod
     def is_socket_available(cls, socket_path: str | Path = cmux_codex_rpc.DEFAULT_SOCKET) -> bool:
@@ -1227,7 +1279,11 @@ class CodexControlDriver:
         cwd = str(Path(slice_spec.get("cwd") or slice_spec.get("worktree_path") or os.getcwd()).resolve())
         with self.rpc_factory(socket_path=self.socket_path, timeout=self.timeout) as client:
             reply = client.request("thread/start", {"cwd": cwd})
-        thread_id = str((reply or {}).get("threadId") or (reply or {}).get("id") or "")
+        # Codex app-server v2: ThreadStartResponse is {thread: {id, path, status, ...}, ...}.
+        thread = (reply or {}).get("thread") if isinstance((reply or {}).get("thread"), dict) else {}
+        thread_id = str(thread.get("id") or "")
+        if not thread_id:
+            raise DriverError("CODEX_THREAD_ID_MISSING", "thread/start returned no thread.id", reply=reply)
         handle = SliceHandle(
             run_id=str(slice_spec["run_id"]),
             slice_id=str(slice_spec["slice_id"]),
@@ -1236,7 +1292,7 @@ class CodexControlDriver:
             cwd=cwd,
             port=slice_spec.get("port"),
             rpc_thread_id=thread_id,
-            transcript_path=str((reply or {}).get("transcriptPath") or ""),
+            transcript_path=str(thread.get("path") or ""),
         )
         prompt = initial_prompt if initial_prompt is not None else slice_spec.get("initial_prompt")
         if prompt:
@@ -1253,33 +1309,58 @@ class CodexControlDriver:
                     "input": [{"type": "text", "text": prompt}],
                 },
             )
-        return {"submitted": True, "rpc_result": res}
+        turn = (res or {}).get("turn") if isinstance((res or {}).get("turn"), dict) else {}
+        if not turn.get("id"):
+            raise DriverError("CODEX_TURN_ID_MISSING", "turn/start returned no turn.id", reply=res)
+        handle.metadata["turn_id"] = str(turn["id"])
+        return {"submitted": True, "turn_id": handle.metadata["turn_id"], "rpc_result": res}
 
     def wait_turn(self, handle: SliceHandle, *, timeout_sec: float = 120.0) -> TurnResult:
+        """Poll `thread/turns/list` until this slice's latest turn leaves `inProgress` (or time runs out)."""
         t0 = time.monotonic()
-        with self.rpc_factory(socket_path=self.socket_path, timeout=min(120.0, max(1.0, timeout_sec))) as client:
-            res = client.request("thread/read", {"threadId": handle.rpc_thread_id})
+        deadline = t0 + max(0.0, float(timeout_sec))
         events: list[dict[str, Any]] = []
-        if handle.transcript_path:
-            polled = self.watcher.poll(handle.transcript_path, handle.transcript_offset)
-            handle.transcript_offset = polled["offset"]
-            events = polled["events"]
-            if polled["gateway_error"]:
+        latest: dict[str, Any] = {}
+        while True:
+            with self.rpc_factory(socket_path=self.socket_path, timeout=min(120.0, max(1.0, timeout_sec))) as client:
+                res = client.request(
+                    "thread/turns/list",
+                    {"threadId": handle.rpc_thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"},
+                )
+            turns = (res or {}).get("data") if isinstance((res or {}).get("data"), list) else []
+            latest = turns[0] if turns and isinstance(turns[0], dict) else {}
+            if handle.transcript_path:
+                polled = self.watcher.poll(handle.transcript_path, handle.transcript_offset)
+                handle.transcript_offset = polled["offset"]
+                events.extend(polled["events"])
+                if polled["gateway_error"]:
+                    return TurnResult(
+                        status="gateway_outage",
+                        exit_reason=polled["gateway_error"],
+                        gateway_error=polled["gateway_error"],
+                        transcript_events=events,
+                        elapsed_seconds=round(time.monotonic() - t0, 3),
+                        raw=latest,
+                    )
+            expected = handle.metadata.get("turn_id")
+            turn_status = str(latest.get("status") or "")
+            if latest and (not expected or latest.get("id") == expected) and turn_status != "inProgress":
                 return TurnResult(
-                    status="gateway_outage",
-                    exit_reason=polled["gateway_error"],
-                    gateway_error=polled["gateway_error"],
+                    status={"completed": "completed", "interrupted": "interrupted"}.get(turn_status, "error"),
+                    exit_reason=f"CODEX_TURN_{turn_status.upper() or 'UNKNOWN'}",
                     transcript_events=events,
                     elapsed_seconds=round(time.monotonic() - t0, 3),
-                    raw=res if isinstance(res, dict) else {},
+                    raw=latest,
                 )
-        return TurnResult(
-            status="completed",
-            exit_reason="RPC_THREAD_READ_OK",
-            transcript_events=events,
-            elapsed_seconds=round(time.monotonic() - t0, 3),
-            raw=res if isinstance(res, dict) else {},
-        )
+            if time.monotonic() >= deadline:
+                return TurnResult(
+                    status="timeout",
+                    exit_reason="CODEX_TURN_STILL_IN_PROGRESS",
+                    transcript_events=events,
+                    elapsed_seconds=round(time.monotonic() - t0, 3),
+                    raw=latest,
+                )
+            self.sleep_fn(self.poll_interval)
 
     def interrupt_slice(
         self,
@@ -1289,8 +1370,11 @@ class CodexControlDriver:
         grace_sec: float = 2.0,
         force: bool = False,
     ) -> dict[str, Any]:
+        turn_id = str(handle.metadata.get("turn_id") or "")
+        if not turn_id:
+            return {"interrupted": False, "reason": "CODEX_TURN_ID_UNKNOWN"}
         with self.rpc_factory(socket_path=self.socket_path, timeout=min(10.0, self.timeout)) as client:
-            res = client.request("turn/interrupt", {"threadId": handle.rpc_thread_id})
+            res = client.request("turn/interrupt", {"threadId": handle.rpc_thread_id, "turnId": turn_id})
         return {"interrupted": True, "rpc_result": res}
 
     def teardown_slice(self, handle: SliceHandle, *, close_pane: bool = True) -> dict[str, Any]:
@@ -1319,8 +1403,10 @@ class _AcpProcessSession:
     ):
         self.proc = proc
         self.approval_policy = approval_policy
-        self.writable_paths = [str(Path(p).resolve()) for p in (writable_paths or [])]
-        self.readonly_contracts = [str(Path(p).resolve()) for p in (readonly_contracts or [])]
+        base = Path(cwd) if cwd else Path.cwd()
+        # Relative rules are worktree-relative, never relative to the orchestrator's own cwd.
+        self.writable_paths = [str((base / p).resolve()) for p in (writable_paths or [])]
+        self.readonly_contracts = [str((base / p).resolve()) for p in (readonly_contracts or [])]
         self.cwd = cwd
         self.next_id = 0
         self.buffer = bytearray()
@@ -1390,53 +1476,66 @@ class OptionalAcpStdioDriver:
             sess.buffer.extend(chunk)
 
     def _decide_permission(self, sess: _AcpProcessSession, params: dict[str, Any]) -> dict[str, Any]:
-        policy = (sess.approval_policy or "never").lower()
-        options = params.get("options") if isinstance(params.get("options"), list) else []
-        allow_opt = "allow"
-        reject_opt = "reject"
-        for opt in options:
-            if isinstance(opt, dict):
-                kind = str(opt.get("kind") or opt.get("optionId") or "").lower()
-                if "allow" in kind and allow_opt == "allow":
-                    allow_opt = str(opt.get("optionId") or "allow")
-                if ("reject" in kind or "deny" in kind) and reject_opt == "reject":
-                    reject_opt = str(opt.get("optionId") or "reject")
+        """Answer an ACP v1 `session/request_permission` ({sessionId, toolCall, options}).
 
-        target_path = (
-            params.get("path")
-            or (params.get("toolCall") or {}).get("path")
-            or (params.get("input") or {}).get("file_path")
-        )
-        if isinstance(target_path, str) and target_path.strip():
-            resolved = str((Path(sess.cwd) / target_path).resolve()) if sess.cwd else str(Path(target_path).resolve())
+        Only `allow_once` is ever selected. Paths come from `toolCall.locations[].path` (plus `rawInput`)
+        and resolve against the slice worktree. Edits without a known path, and `execute` calls, are rejected.
+        """
+        policy = (sess.approval_policy or "never").lower()
+        options = [o for o in (params.get("options") or []) if isinstance(o, dict)]
+
+        def _option(*kinds: str) -> str | None:
+            for kind in kinds:
+                for opt in options:
+                    if str(opt.get("kind") or "") == kind and opt.get("optionId"):
+                        return str(opt["optionId"])
+            return None
+
+        allow_opt = _option("allow_once")
+        reject_opt = _option("reject_once", "reject_always")
+
+        def _reject(reason: str) -> dict[str, Any]:
+            outcome = {"outcome": "selected", "optionId": reject_opt} if reject_opt else {"outcome": "cancelled"}
+            return {"approved": False, "decision": "deny", "reason": reason, "outcome": outcome}
+
+        tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        raw_input = tool_call.get("rawInput") if isinstance(tool_call.get("rawInput"), dict) else {}
+        targets = [
+            str(loc.get("path"))
+            for loc in (tool_call.get("locations") or [])
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str) and loc["path"].strip()
+        ]
+        for legacy in (
+            raw_input.get("file_path"),
+            raw_input.get("path"),
+            params.get("path"),
+            tool_call.get("path"),
+            (params.get("input") or {}).get("file_path") if isinstance(params.get("input"), dict) else None,
+        ):
+            if isinstance(legacy, str) and legacy.strip():
+                targets.append(legacy)
+
+        tool_kind = str(tool_call.get("kind") or "")
+        if tool_kind == "execute":
+            return _reject("EXECUTE_REQUIRES_HUMAN_APPROVAL")
+        if not targets and tool_kind in {"edit", "delete", "move", "other", ""}:
+            return _reject("PERMISSION_TARGET_UNKNOWN")
+
+        for target in targets:
+            base = Path(sess.cwd) if sess.cwd else Path.cwd()
+            resolved = str((base / target).resolve())
             for ro in sess.readonly_contracts:
                 if resolved == ro or resolved.startswith(ro.rstrip("/") + "/"):
-                    return {
-                        "approved": False,
-                        "decision": "deny",
-                        "reason": "CONTRACT_READONLY_VIOLATION",
-                        "outcome": {"outcome": "selected", "optionId": reject_opt},
-                    }
-            if sess.writable_paths:
-                in_writable = any(
-                    resolved == wp or resolved.startswith(wp.rstrip("/") + "/")
-                    for wp in sess.writable_paths
-                )
-                if not in_writable:
-                    return {
-                        "approved": False,
-                        "decision": "deny",
-                        "reason": "WRITE_OUTSIDE_OWNERSHIP_BOUNDARY",
-                        "outcome": {"outcome": "selected", "optionId": reject_opt},
-                    }
+                    return _reject("CONTRACT_READONLY_VIOLATION")
+            if sess.writable_paths and not any(
+                resolved == wp or resolved.startswith(wp.rstrip("/") + "/") for wp in sess.writable_paths
+            ):
+                return _reject("WRITE_OUTSIDE_OWNERSHIP_BOUNDARY")
 
         if policy in {"deny", "reject", "strict_deny", "untrusted"}:
-            return {
-                "approved": False,
-                "decision": "deny",
-                "outcome": {"outcome": "cancelled"},
-            }
-
+            return _reject("APPROVAL_POLICY_DENY")
+        if allow_opt is None:
+            return _reject("NO_ALLOW_ONCE_OPTION")
         return {
             "approved": True,
             "decision": "allow",
@@ -1471,7 +1570,7 @@ class OptionalAcpStdioDriver:
                     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                     decision = self._decide_permission(sess, params)
                     sess.permission_decisions.append({"id": msg["id"], "params": params, "decision": decision})
-                    self._send_jsonrpc(sess, {"jsonrpc": "2.0", "id": msg["id"], "result": decision})
+                    self._send_jsonrpc(sess, {"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": decision["outcome"]}})
                 else:
                     self._send_jsonrpc(
                         sess,
@@ -1543,18 +1642,19 @@ class OptionalAcpStdioDriver:
                 {
                     "protocolVersion": 1,
                     "clientInfo": {"name": "mac-orch", "version": "0.6.0"},
-                    "capabilities": {},
+                    "clientCapabilities": {},
                 },
                 timeout_sec=init_timeout,
             )
-            self._send_jsonrpc(sess, {"jsonrpc": "2.0", "method": "initialized", "params": {}})
             new_res = self._request_sync(
                 sess,
                 "session/new",
                 {"cwd": cwd, "mcpServers": []},
                 timeout_sec=init_timeout,
             )
-            acp_sid = str(new_res.get("sessionId") or new_res.get("id") or f"acp-{slice_id}")
+            acp_sid = str(new_res.get("sessionId") or "")
+            if not acp_sid:
+                raise DriverError("ACP_SESSION_ID_MISSING", "session/new returned no sessionId", result=new_res)
         except BaseException:
             self._sessions.pop(key, None)
             _kill_process_group(proc.pid, proc.pid, signal.SIGTERM)
@@ -1572,6 +1672,7 @@ class OptionalAcpStdioDriver:
             acp_session_id=acp_sid,
             launch_command=shlex.join(argv),
             env={str(k): str(v) for k, v in (slice_spec.get("env") or {}).items()},
+            metadata={"proc_fingerprint": process_fingerprint(proc.pid)},
         )
         prompt = initial_prompt if initial_prompt is not None else slice_spec.get("initial_prompt")
         if prompt:
@@ -1644,11 +1745,17 @@ class OptionalAcpStdioDriver:
         if isinstance(result.get("output"), str):
             chunks.append(result["output"])
 
-        stop_reason = str(result.get("stopReason") or "end_turn")
-        status = "interrupted" if stop_reason in {"cancelled", "canceled"} else "completed"
+        stop_reason = str(result.get("stopReason") or "")
+        # ACP v1 StopReason: end_turn | max_tokens | max_turn_requests | refusal | cancelled
+        status = {
+            "end_turn": "completed",
+            "cancelled": "interrupted",
+            "canceled": "interrupted",
+            "refusal": "safety_stop",
+        }.get(stop_reason, "error")
         return TurnResult(
             status=status,
-            exit_reason=stop_reason,
+            exit_reason=stop_reason or "STOP_REASON_MISSING",
             output_tail="".join(chunks)[-1200:],
             transcript_events=list(sess.updates),
             permission_decisions=list(sess.permission_decisions),
@@ -1791,6 +1898,7 @@ class LocalCommandDriver:
             pgid=proc.pid,
             launch_command=cmd if isinstance(cmd, str) else shlex.join([str(x) for x in cmd]),
             env={str(k): str(v) for k, v in (slice_spec.get("env") or {}).items()},
+            metadata={"proc_fingerprint": process_fingerprint(proc.pid)},
         )
 
     def send_turn(self, handle: SliceHandle, prompt: str) -> dict[str, Any]:
@@ -2076,7 +2184,10 @@ class ClaudeStreamJsonDriver:
             station=str(slice_spec.get("station") or "linxi"),
             launch_command=shlex.join(argv),
             env=slice_env_vars,
-            metadata={"tee_log_path": tee_path_str} if tee_path_str else {},
+            metadata={
+                "proc_fingerprint": process_fingerprint(proc.pid),
+                **({"tee_log_path": tee_path_str} if tee_path_str else {}),
+            },
         )
 
         prompt = initial_prompt if initial_prompt is not None else (slice_spec.get("initial_prompt") or slice_spec.get("prompt"))

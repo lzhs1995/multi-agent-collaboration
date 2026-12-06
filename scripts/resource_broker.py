@@ -46,6 +46,11 @@ AGENT_FORCE_BLOCK_ENV_VARS = (
     "CODEX_CI",
     "ANTIGRAVITY_CLI",
     "MAC_ORCH_SLICE_ID",
+    "HERDR_SOCKET_PATH",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
 )
 _CODEX_NAME_RE = re.compile(r"(?:^|[-_:\s/|\[])(?:codex|cx)(?:$|[-_0-9:\s/|\]])", re.IGNORECASE)
 _CLAUDE_NAME_RE = re.compile(r"(?:^|[-_:\s/|\[])(?:claude|cc)(?:$|[-_0-9:\s/|\]])", re.IGNORECASE)
@@ -123,8 +128,19 @@ def _verify_human_force_authorization(
     stdin=None,
     stdout=None,
 ) -> dict:
-    """Gate ``--force`` mutations behind either a signed disposition JSON or a non-agent interactive TTY."""
+    """Gate ``--force`` mutations behind a typed ``CONFIRM <id8>`` on a real, non-agent terminal.
+
+    A disposition JSON never replaces that confirmation: any process running as the user can write one
+    (R3-B2). When supplied it must still match the row, and it is only recorded as evidence.
+    This is a speed bump against agents, not a security boundary against code running as the user.
+    """
     expected_sha = canonical_ticket_row_sha256(row)
+    env = os.environ if environ is None else environ
+    for var in AGENT_FORCE_BLOCK_ENV_VARS:
+        if str(env.get(var) or "").strip():
+            raise ResourceBusy("FORCE_REQUIRES_HUMAN_CONFIRMATION")
+
+    disposition = None
     if disposition_path:
         disp_file = Path(disposition_path).expanduser()
         if not disp_file.is_file() or disp_file.is_symlink():
@@ -140,16 +156,7 @@ def _verify_human_force_authorization(
             or doc.get("original_row_sha256") != expected_sha
         ):
             raise ResourceBusy("FORCE_REQUIRES_HUMAN_CONFIRMATION")
-        return {
-            "force_auth_mode": "signed_disposition",
-            "disposition_path": str(disp_file.resolve()),
-            "original_row_sha256": expected_sha,
-        }
-
-    env = os.environ if environ is None else environ
-    for var in AGENT_FORCE_BLOCK_ENV_VARS:
-        if str(env.get(var) or "").strip():
-            raise ResourceBusy("FORCE_REQUIRES_HUMAN_CONFIRMATION")
+        disposition = str(disp_file.resolve())
 
     in_stream = sys.stdin if stdin is None else stdin
     out_stream = sys.stdout if stdout is None else stdout
@@ -163,9 +170,15 @@ def _verify_human_force_authorization(
 
     expected_phrase = f"CONFIRM {row['id'][:8]}"
     prompt_text = f"Type {expected_phrase} to force-modify ticket: "
-    reader = input_fn if input_fn is not None else input
     try:
-        answer = str(reader(prompt_text) or "").strip()
+        if input_fn is not None:
+            answer = str(input_fn(prompt_text) or "").strip()
+        else:
+            # Read the controlling terminal, not stdin, so piped input cannot answer for a human.
+            with open("/dev/tty", "r+", encoding="utf-8") as tty:
+                tty.write(prompt_text)
+                tty.flush()
+                answer = tty.readline().strip()
     except (EOFError, OSError) as exc:
         raise ResourceBusy("FORCE_REQUIRES_HUMAN_CONFIRMATION") from exc
     if answer != expected_phrase:
@@ -173,6 +186,7 @@ def _verify_human_force_authorization(
     return {
         "force_auth_mode": "interactive_tty_confirm",
         "original_row_sha256": expected_sha,
+        **({"disposition_path": disposition} if disposition else {}),
     }
 
 
@@ -830,6 +844,14 @@ class Broker:
             if k != "ticket_id":
                 merged[k] = v
         return merged
+
+    def _force_protected_reason(self, ticket_id, resource):
+        """Resources whose release needs a terminal receipt stay protected even under a human ``--force``."""
+        if str(resource).startswith("nlm-account:"):
+            return "NLM_ACCOUNT_REQUIRES_TERMINAL_RELEASE"
+        if self._word_owned_lookup(ticket_id) is not None:
+            return "WORD_OWNED_TRANSACTION_REQUIRES_ORIGINAL_RELEASE"
+        return None
 
     def _word_owned_lookup(self, ticket_id: str):
         if not self._has_table("word_owned_transactions"):
@@ -1926,6 +1948,7 @@ class Broker:
         reclaimed = []
         promoted = []
         skipped = []
+        cancelled_orphans = self._cancel_orphan_orch_waiting(ts) if force_ticket_id is None else []
 
         for row in active_rows:
             tid = row["id"]
@@ -1934,6 +1957,9 @@ class Broker:
             force_auth = None
 
             if forced:
+                protected = self._force_protected_reason(tid, resource)
+                if protected:
+                    raise ResourceBusy(protected)
                 force_auth = _verify_human_force_authorization(
                     row, disposition_path=disposition_path, input_fn=input_fn
                 )
@@ -2094,7 +2120,44 @@ class Broker:
             "reclaimed": reclaimed,
             "promoted": promoted,
             "skipped": skipped,
+            "cancelled_orphans": cancelled_orphans,
         }
+
+    def _cancel_orphan_orch_waiting(self, ts):
+        """Cancel ``WAITING`` tickets that mac-orch queued for a holder process that no longer exists.
+
+        Only rows with a ``ticket_orch_meta.holder_pid`` qualify; v0.5.2 queue rows have no sidecar row
+        and are never touched here.
+        """
+        if not self._has_table("ticket_orch_meta"):
+            return []
+        rows = self.db.execute(
+            """
+            SELECT t.id, m.holder_pid FROM tickets t JOIN ticket_orch_meta m ON m.ticket_id = t.id
+            WHERE t.status='WAITING' AND m.holder_pid IS NOT NULL ORDER BY t.requested ASC
+            """
+        ).fetchall()
+        cancelled = []
+        for tid, holder_pid in rows:
+            if self._bound(tid) or pid_alive(holder_pid):
+                continue
+            reason = f"ORPHAN_ORCH_WAITING_DEAD_HOLDER:{holder_pid}"
+            with self.transaction():
+                self._ensure_orch_meta_schema_in_tx()
+                current = self.db.execute("SELECT status FROM tickets WHERE id=?", (tid,)).fetchone()
+                if current is None or current["status"] != "WAITING":
+                    continue
+                proof = {"status": "CANCELLED", "reason": reason, "cancelled_at": ts, "forced": False}
+                self.db.execute(
+                    "UPDATE tickets SET status='CANCELLED', release_proof=? WHERE id=?",
+                    (json.dumps(proof, ensure_ascii=False), tid),
+                )
+                self.db.execute(
+                    "UPDATE ticket_orch_meta SET reclaimed_reason=?, released_at=? WHERE ticket_id=?",
+                    (reason, ts, tid),
+                )
+            cancelled.append(self._merged_ticket(tid))
+        return cancelled
 
     def inspect_locks(self, *, now=None, adapter_registry=None):
         """Return detailed per-resource lock diagnostics (strictly zero-DDL / zero-write)."""
@@ -2356,6 +2419,9 @@ class Broker:
         force_auth = None
 
         if force:
+            protected = self._force_protected_reason(tid, resource)
+            if protected:
+                raise ResourceBusy(protected)
             force_auth = _verify_human_force_authorization(
                 ticket_dict, disposition_path=disposition_path, input_fn=input_fn
             )

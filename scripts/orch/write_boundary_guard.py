@@ -898,16 +898,17 @@ def evaluate(
     if not raw_spec_path:
         return "allow", ""
 
+    # Inside a slice (spec env set) an unreadable spec fails closed: the boundary cannot be checked.
     spec_file = Path(raw_spec_path).expanduser()
     if not spec_file.is_file():
-        return "allow", ""
+        return "deny", f"SLICE_SPEC_UNREADABLE: {spec_file} is missing"
 
     try:
         spec = json.loads(spec_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "allow", ""
+    except (OSError, ValueError) as exc:
+        return "deny", f"SLICE_SPEC_UNREADABLE: {spec_file}: {exc}"
     if not isinstance(spec, dict) or "worktree_path" not in spec:
-        return "allow", ""
+        return "deny", f"SLICE_SPEC_UNREADABLE: {spec_file} has no worktree_path"
 
     event_name = payload.get("hook_event_name") or payload.get("hookEventName") or "PreToolUse"
     if event_name != "PreToolUse":
@@ -1017,12 +1018,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         payload = json.load(sys.stdin)
-    except (ValueError, RecursionError, OSError):
-        return 0
+    except (ValueError, RecursionError, OSError) as exc:
+        print(f"WRITE_BOUNDARY_GUARD_FAIL_CLOSED: unreadable hook payload: {exc}", file=sys.stderr)
+        return 2
     if not isinstance(payload, Mapping):
-        return 0
+        print("WRITE_BOUNDARY_GUARD_FAIL_CLOSED: hook payload is not an object", file=sys.stderr)
+        return 2
 
-    action, reason = evaluate(payload, spec_path=spec_env)
+    try:
+        action, reason = evaluate(payload, spec_path=spec_env)
+    except Exception as exc:  # an internal error must not turn into a silent allow
+        print(f"WRITE_BOUNDARY_GUARD_FAIL_CLOSED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     if action == "deny":
         if payload.get("tool_name") == "Bash":
             print(

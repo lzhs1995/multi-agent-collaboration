@@ -17,12 +17,16 @@ from typing import Any
 try:
     from .workspace_isolator import (
         SLICE_SPEC_FILENAME,
+        check_disk_gate,
+        checkout_peak_bytes,
         cleanup_slice_worktree,
         default_state_dir,
     )
 except ImportError:
     from workspace_isolator import (  # type: ignore[no-redef]
         SLICE_SPEC_FILENAME,
+        check_disk_gate,
+        checkout_peak_bytes,
         cleanup_slice_worktree,
         default_state_dir,
     )
@@ -34,6 +38,7 @@ STATUS_CONFLICT_NEEDS_SLICE_FIX = "CONFLICT_NEEDS_SLICE_FIX"
 STATUS_ESCALATE_HUMAN = "ESCALATE_HUMAN"
 STATUS_GATE_FAILED = "GATE_FAILED"
 STATUS_BASE_WORKTREE_DIRTY = "BASE_WORKTREE_DIRTY"
+STATUS_MERGE_ERROR = "MERGE_ERROR"
 
 MAX_SLICE_CONFLICT_RETRIES = 2
 _OUTPUT_TAIL_CHARS = 4000
@@ -165,7 +170,11 @@ class MergeQueue:
         *,
         cleanup_merged_worktrees: bool = True,
         default_gate_timeout: float = 300.0,
+        enforce_disk_gate: bool = True,
+        disk_gate_bin: str | os.PathLike[str] | None = None,
     ) -> None:
+        self.enforce_disk_gate = enforce_disk_gate
+        self.disk_gate_bin = disk_gate_bin
         self.state_dir = default_state_dir(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.queue_file = self.state_dir / "merge_queue.json"
@@ -364,15 +373,27 @@ class MergeQueue:
                 _run_git(integration_wt, ["-c", "core.excludesFile=", "clean", "-fd"])
             return integration_wt
 
-        if holder is None:
-            _run_git(repo_root, ["worktree", "add", str(integration_wt), base_branch])
-        else:
-            # base_branch is currently checked out (e.g. at repo_root); attach detached at base_branch
-            _run_git(
-                repo_root,
-                ["worktree", "add", "--detach", str(integration_wt), base_ref_full],
-            )
+        self._admit_checkout(repo_root, base_ref_full)
+        # Always detached: holding refs/heads/<base> here would stop the user from checking it out.
+        _run_git(
+            repo_root,
+            ["worktree", "add", "--detach", str(integration_wt), base_ref_full],
+        )
         return integration_wt.resolve()
+
+    def _admit_checkout(self, repo_root: Path, ref: str) -> None:
+        if self.enforce_disk_gate:
+            check_disk_gate(checkout_peak_bytes(repo_root, ref), disk_gate_bin=self.disk_gate_bin)
+
+    def remove_integration_worktree(self, repo_root: str | os.PathLike[str], run_id: str) -> bool:
+        """Remove the orchestrator-owned detached `_integration` checkout of `run_id` (recreated on demand)."""
+        root = Path(repo_root).expanduser().resolve()
+        integration_wt = (root / ".worktrees" / run_id / "_integration").resolve()
+        if not integration_wt.exists():
+            return False
+        proc = _run_git(root, ["worktree", "remove", "--force", str(integration_wt)], check=False)
+        _run_git(root, ["worktree", "prune"], check=False)
+        return proc.returncode == 0
 
     def _ensure_slice_worktree(
         self,
@@ -397,6 +418,7 @@ class MergeQueue:
         ephemeral_wt.parent.mkdir(parents=True, exist_ok=True)
         if ephemeral_wt.exists():
             _run_git(repo_root, ["worktree", "remove", "--force", str(ephemeral_wt)], check=False)
+        self._admit_checkout(repo_root, f"refs/heads/{branch}")
         _run_git(repo_root, ["worktree", "add", str(ephemeral_wt), branch])
         return ephemeral_wt, True
 
@@ -521,7 +543,10 @@ class MergeQueue:
                 if candidate is None:
                     return None
 
-                result = self._execute_item(candidate, cleanup_override=cleanup_worktree)
+                try:
+                    result = self._execute_item(candidate, cleanup_override=cleanup_worktree)
+                except Exception as exc:  # record the failure instead of leaving the item QUEUED forever
+                    result = {"status": STATUS_MERGE_ERROR, "error": f"{type(exc).__name__}: {exc}"[:1200]}
 
                 def _save_outcome(st: dict[str, Any]) -> dict[str, Any]:
                     for entry in st["items"]:
@@ -646,31 +671,36 @@ class MergeQueue:
                     "error": ff_err,
                 }
 
+            # Base already moved: from here on a cleanup problem is a warning, never a stuck run.
             cleaned = False
+            cleanup_warning = ""
             if do_cleanup and not created_ephemeral:
                 spec_in_wt = slice_wt / SLICE_SPEC_FILENAME
-                if spec_in_wt.is_file():
-                    cleanup_slice_worktree(spec_in_wt, force=False, state_dir=self.state_dir)
-                else:
-                    cleanup_slice_worktree(
-                        {
-                            "run_id": run_id,
-                            "slice_id": slice_id,
-                            "mode": "git_worktree",
-                            "worktree_path": str(slice_wt),
-                            "repo_root": str(repo_root),
-                            "branch": branch,
-                            "base_ref": base_branch,
-                            "writable_paths": ["."],
-                            "readonly_contracts": [],
-                            "port": 0,
-                            "created_at": "",
-                            "state_dir": str(self.state_dir),
-                        },
-                        force=False,
-                        state_dir=self.state_dir,
-                    )
-                cleaned = True
+                try:
+                    if spec_in_wt.is_file():
+                        cleanup_slice_worktree(spec_in_wt, force=False, state_dir=self.state_dir)
+                    else:
+                        cleanup_slice_worktree(
+                            {
+                                "run_id": run_id,
+                                "slice_id": slice_id,
+                                "mode": "git_worktree",
+                                "worktree_path": str(slice_wt),
+                                "repo_root": str(repo_root),
+                                "branch": branch,
+                                "base_ref": base_branch,
+                                "writable_paths": ["."],
+                                "readonly_contracts": [],
+                                "port": 0,
+                                "created_at": "",
+                                "state_dir": str(self.state_dir),
+                            },
+                            force=False,
+                            state_dir=self.state_dir,
+                        )
+                    cleaned = True
+                except Exception as exc:
+                    cleanup_warning = f"{type(exc).__name__}: {exc}"[:600]
 
             return {
                 "status": STATUS_MERGED,
@@ -683,6 +713,7 @@ class MergeQueue:
                 "gate_stdout_tail": gate_out_tail,
                 "gate_stderr_tail": gate_err_tail,
                 "worktree_cleaned": cleaned,
+                **({"cleanup_warning": cleanup_warning} if cleanup_warning else {}),
             }
         finally:
             if created_ephemeral and slice_wt.exists():

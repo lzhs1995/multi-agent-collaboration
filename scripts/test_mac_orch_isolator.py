@@ -327,7 +327,7 @@ class WorkspaceIsolatorTests(unittest.TestCase):
             doc = json.loads(local_settings.read_text(encoding="utf-8"))
             pretool_entries = doc["hooks"]["PreToolUse"]
             self.assertEqual(1, len(pretool_entries))
-            self.assertEqual("Edit|Write|MultiEdit|NotebookEdit", pretool_entries[0]["matcher"])
+            self.assertEqual("Edit|Write|MultiEdit|NotebookEdit|Bash", pretool_entries[0]["matcher"])
             hook_cmd = pretool_entries[0]["hooks"][0]["command"]
             self.assertIn(str(GUARD_SCRIPT.resolve()), hook_cmd)
 

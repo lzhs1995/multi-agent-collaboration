@@ -90,7 +90,7 @@ class MergeQueueIntegrationTests(unittest.TestCase):
             _git(wt_b, "add", "module_b.py")
             _git(wt_b, "commit", "-m", "add module_b")
 
-            queue = mq_mod.MergeQueue(state_dir=state_dir)
+            queue = mq_mod.MergeQueue(state_dir=state_dir, enforce_disk_gate=False)
             gate_argv = [
                 sys.executable,
                 "-B",
@@ -165,7 +165,7 @@ class MergeQueueIntegrationTests(unittest.TestCase):
             _git(wt, "add", "calc.py")
             _git(wt, "commit", "-m", "synthetic_perturbation failing gate")
 
-            queue = mq_mod.MergeQueue(state_dir=state_dir)
+            queue = mq_mod.MergeQueue(state_dir=state_dir, enforce_disk_gate=False)
             gate_cmd = f'"{sys.executable}" -B -c "import calc, sys; sys.exit(0 if calc.RESULT == 42 else 3)"'
             queue.enqueue(
                 "run-gate",
@@ -244,7 +244,7 @@ class MergeQueueIntegrationTests(unittest.TestCase):
             _git(wt_2, "add", "shared_line.txt")
             _git(wt_2, "commit", "-m", "slice 2 conflicting update")
 
-            queue = mq_mod.MergeQueue(state_dir=state_dir)
+            queue = mq_mod.MergeQueue(state_dir=state_dir, enforce_disk_gate=False)
             queue.enqueue("run-conflict", "slice-1", repo, spec_1.branch, "main", None, wt_1)
             queue.enqueue("run-conflict", "slice-2", repo, spec_2.branch, "main", None, wt_2)
 
@@ -304,7 +304,7 @@ class MergeQueueIntegrationTests(unittest.TestCase):
             _git(wt, "add", "detached_feature.py")
             _git(wt, "commit", "-m", "feature when main not checked out at root")
 
-            queue = mq_mod.MergeQueue(state_dir=state_dir)
+            queue = mq_mod.MergeQueue(state_dir=state_dir, enforce_disk_gate=False)
             queue.enqueue("run-noncheckout", "slice-only", repo, spec.branch, "main", None, wt)
             res = queue.process_next()
             assert res is not None
