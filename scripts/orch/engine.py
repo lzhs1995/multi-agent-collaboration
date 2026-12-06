@@ -262,22 +262,10 @@ class OrchestratorEngine:
         self._lock = threading.RLock()
 
     def _open_broker(self) -> Any:
+        """Open Resource Broker without implicitly registering resources or mutating schema."""
         import resource_broker
 
-        broker = resource_broker.Broker(self.broker_root)
-        if hasattr(broker, "register_standard_resources"):
-            broker.register_standard_resources()
-        else:
-            for spec in resource_adapters.default_resource_Specs(broker_root=self.broker_root):
-                try:
-                    broker.configure(
-                        spec["name"],
-                        spec.get("external_locks", []),
-                        spec.get("release_requirements"),
-                    )
-                except Exception:
-                    pass
-        return broker
+        return resource_broker.Broker(self.broker_root)
 
     def _open_merge_queue(self) -> Any:
         if self.merge_queue_factory is not None:
@@ -500,6 +488,7 @@ class OrchestratorEngine:
                             "herdr_session": slice_plan.get("herdr_session", ""),
                             "pane_id": slice_plan.get("pane_id", ""),
                             "agent_name": f"orch-{sid}"[:31],
+                            "agent_kind": str(slice_plan.get("agent_kind") or "codex"),
                             "holder_pid": os.getpid(),
                             "ttl_seconds": float(slice_plan.get("max_duration_seconds") or 900.0),
                         },
@@ -539,24 +528,26 @@ class OrchestratorEngine:
         try:
             for t in tickets:
                 tid = t.get("id")
-                if not tid or t.get("status") != "ACTIVE":
+                tok = t.get("token")
+                if not tid or t.get("status") != "ACTIVE" or not tok:
                     continue
+                proof_dict = {"pending": False, "own_processes_empty": True}
                 try:
                     if hasattr(broker, "release_and_wake"):
                         rw_kwargs = _filter_supported_kwargs(
                             broker.release_and_wake,
                             {
                                 "ticket_id": tid,
-                                "token": t.get("token"),
-                                "release_proof": json.dumps({"pending": False, "own_processes_empty": True}),
+                                "token": tok,
+                                "release_proof": proof_dict,
                             },
                         )
                         if "ticket_id" in rw_kwargs:
                             broker.release_and_wake(**rw_kwargs)
                         else:
-                            broker.release_and_wake(tid)
-                    elif t.get("token"):
-                        broker.release(tid, t["token"], {"pending": False, "own_processes_empty": True}, reconcile=True)
+                            broker.release_and_wake(tid, token=tok, release_proof=proof_dict)
+                    else:
+                        broker.release(tid, tok, proof_dict, reconcile=True)
                 except Exception:
                     continue
         finally:
@@ -626,8 +617,13 @@ class OrchestratorEngine:
         else:
             subprocess.run([*git_base, "add", "-A"], check=False, capture_output=True)
 
-        # Never commit orchestrator slice metadata, worktree dirs, or readonly symlink mounts.
-        for skip in (workspace_isolator.SLICE_SPEC_FILENAME, ".worktrees", *shared_links.keys()):
+        # Never commit orchestrator slice metadata, worktree-local hooks, worktree dirs, or readonly symlink mounts.
+        for skip in (
+            workspace_isolator.SLICE_SPEC_FILENAME,
+            workspace_isolator.CLAUDE_LOCAL_SETTINGS_REL,
+            ".worktrees",
+            *shared_links.keys(),
+        ):
             subprocess.run(
                 ["git", "-C", str(worktree_path), "reset", "-q", "HEAD", "--", skip],
                 check=False,

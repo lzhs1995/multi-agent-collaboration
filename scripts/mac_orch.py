@@ -399,7 +399,8 @@ def render_status_board(snapshot: dict[str, Any]) -> str:
             sess_part = active.get("herdr_session") or ""
             loc = f"{sess_part}:{pane_part}".strip(":")
             holder_str = f"{loc} ({active['task_id']})" if loc else str(active["task_id"])
-            held_str = format_duration_short(active.get("held_seconds"))
+            held_raw = active.get("held_seconds")
+            held_str = "unknown" if held_raw is None else format_duration_short(held_raw)
             diag_str = (
                 f"疑似僵死 ({active.get('stale_classification')})，可执行 mac-orch reap/unlock"
                 if is_stale
@@ -541,6 +542,8 @@ def cmd_status(args: argparse.Namespace) -> int:
 def cmd_top(args: argparse.Namespace) -> int:
     interval = max(0.5, float(args.interval))
     max_iters = int(args.iterations) if args.iterations is not None else 0
+    if max_iters == 0 and not sys.stdout.isatty():
+        max_iters = 1
     count = 0
     try:
         while True:
@@ -594,7 +597,8 @@ def cmd_locks(args: argparse.Namespace) -> int:
             tid = active["id"][:12]
             loc = f"{active.get('herdr_session') or ''}:{active.get('pane_id') or active.get('agent_name') or ''}".strip(":")
             holder = f"{loc} ({active['task_id']})" if loc else str(active["task_id"])
-            held = format_duration_short(active.get("held_seconds"))
+            held_raw = active.get("held_seconds")
+            held = "unknown" if held_raw is None else format_duration_short(held_raw)
             note = active.get("stale_classification") or "正常租约"
         wait_desc = (
             f"{len(wlist)} 排队 (队首: {wlist[0]['task_id'][:18]})"
@@ -613,6 +617,26 @@ def cmd_locks(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_register_resources(args: argparse.Namespace) -> int:
+    broker = resource_broker.Broker(args.broker_root)
+    try:
+        res = broker.register_standard_resources(
+            word_lock_path=args.word_lock,
+            stata_lock_path=args.stata_lock,
+            rstudio_lock_path=args.rstudio_lock,
+            stata_port=args.stata_port,
+            rstudio_session=args.rstudio_session,
+            extra_ports=args.extra_port or [],
+        )
+    except (resource_broker.ResourceBusy, ValueError) as exc:
+        print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    finally:
+        broker.db.close()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_acquire(args: argparse.Namespace) -> int:
     broker = resource_broker.Broker(args.broker_root)
     try:
@@ -624,9 +648,31 @@ def cmd_acquire(args: argparse.Namespace) -> int:
             herdr_session=args.herdr_session or "",
             pane_id=args.pane_id or "",
             agent_name=args.agent_name or "",
+            agent_kind=args.agent_kind or "",
             holder_pid=args.holder_pid,
             ttl_seconds=args.ttl_seconds,
         )
+    except (resource_broker.ResourceBusy, ValueError) as exc:
+        print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    finally:
+        broker.db.close()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_claim_wakeup(args: argparse.Namespace) -> int:
+    broker = resource_broker.Broker(args.broker_root)
+    try:
+        res = broker.claim_wakeup(
+            args.ticket,
+            task_id=args.task_id,
+            workspace_uuid=args.workspace_uuid,
+            surface_uuid=args.surface_uuid,
+        )
+    except (resource_broker.ResourceBusy, ValueError) as exc:
+        print(json.dumps({"status": "BLOCKED", "ticket": args.ticket, "reason": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
     finally:
         broker.db.close()
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -640,7 +686,15 @@ def cmd_release(args: argparse.Namespace) -> int:
         if args.proof:
             p = Path(args.proof)
             proof = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else json.loads(args.proof)
-        res = broker.release_and_wake(args.ticket, token=args.token, release_proof=proof)
+        res = broker.release_and_wake(
+            args.ticket,
+            token=args.token,
+            release_proof=proof,
+            reconcile=args.reconcile,
+        )
+    except (resource_broker.ResourceBusy, ValueError) as exc:
+        print(json.dumps({"status": "BLOCKED", "ticket": args.ticket, "reason": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
     finally:
         broker.db.close()
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -652,8 +706,12 @@ def cmd_reap(args: argparse.Namespace) -> int:
     try:
         res = broker.reclaim_stale_tickets(
             force_ticket_id=args.force_ticket,
+            disposition_path=args.disposition_file,
             promote_next=not args.no_promote,
         )
+    except (resource_broker.ResourceBusy, ValueError) as exc:
+        print(json.dumps({"status": "BLOCKED", "reason": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
     finally:
         broker.db.close()
     if args.json:
@@ -687,12 +745,37 @@ def cmd_unlock(args: argparse.Namespace) -> int:
             args.target,
             reason=args.reason,
             token=args.token,
+            task_id=args.task_id,
+            workspace_uuid=args.workspace_uuid,
+            surface_uuid=args.surface_uuid,
             promote_next=not args.no_promote,
             force=args.force,
+            disposition_path=args.disposition_file,
         )
     except (resource_broker.ResourceBusy, ValueError) as exc:
         err = {"status": "BLOCKED", "target": args.target, "reason": str(exc)}
         print(json.dumps(err, ensure_ascii=False, indent=2))
+        return 2
+    finally:
+        broker.db.close()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    broker = resource_broker.Broker(args.broker_root)
+    try:
+        res = broker.cancel_ticket(
+            args.ticket,
+            reason=args.reason,
+            task_id=args.task_id,
+            workspace_uuid=args.workspace_uuid,
+            surface_uuid=args.surface_uuid,
+            force=args.force,
+            disposition_path=args.disposition_file,
+        )
+    except (resource_broker.ResourceBusy, ValueError) as exc:
+        print(json.dumps({"status": "BLOCKED", "ticket": args.ticket, "reason": str(exc)}, ensure_ascii=False, indent=2))
         return 2
     finally:
         broker.db.close()
@@ -830,7 +913,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_locks.add_argument("--json", action="store_true", help="Emit JSON snapshot")
     p_locks.set_defaults(func=cmd_locks)
 
-    p_acq = sub.add_parser("acquire", help="Acquire or enqueue a shared resource lease")
+    for reg_name in ("register-resources", "register-standard"):
+        p_reg = sub.add_parser(reg_name, help="Explicitly register standard shared resources in queue.sqlite3")
+        p_reg.add_argument("--word-lock", default=None, help="Optional word-automation.lock path override")
+        p_reg.add_argument("--stata-lock", default=None, help="Optional external OS lock path for Stata")
+        p_reg.add_argument("--rstudio-lock", default=None, help="Optional external OS lock path for RStudio")
+        p_reg.add_argument("--stata-port", type=int, default=17485)
+        p_reg.add_argument("--rstudio-session", default="default")
+        p_reg.add_argument("--extra-port", type=int, action="append", default=[])
+        p_reg.set_defaults(func=cmd_register_resources)
+
+    p_acq = sub.add_parser("acquire", help="Acquire or enqueue a shared resource lease (requires explicit registration)")
     p_acq.add_argument("--resource", required=True, help="Resource name (e.g. stata-workbench:17485)")
     p_acq.add_argument("--task-id", required=True, help="Caller task or run:slice identifier")
     p_acq.add_argument("--workspace-uuid", default="")
@@ -838,29 +931,53 @@ def build_parser() -> argparse.ArgumentParser:
     p_acq.add_argument("--herdr-session", default="")
     p_acq.add_argument("--pane-id", default="")
     p_acq.add_argument("--agent-name", default="")
+    p_acq.add_argument("--agent-kind", default="")
     p_acq.add_argument("--holder-pid", type=int, default=None)
     p_acq.add_argument("--ttl-seconds", type=float, default=900.0)
     p_acq.set_defaults(func=cmd_acquire)
 
-    p_rel = sub.add_parser("release", help="Release an active ticket and wake the next waiting agent")
+    p_claim = sub.add_parser("claim-wakeup", help="Claim lease token for a promoted ticket using 3-tuple owner identity")
+    p_claim.add_argument("--ticket", required=True, help="Promoted ticket UUID")
+    p_claim.add_argument("--task-id", required=True, help="Exact owner task_id")
+    p_claim.add_argument("--workspace-uuid", required=True, help="Exact owner workspace_uuid")
+    p_claim.add_argument("--surface-uuid", required=True, help="Exact owner surface_uuid")
+    p_claim.set_defaults(func=cmd_claim_wakeup)
+
+    p_rel = sub.add_parser("release", help="Release an active ticket (mandatory --token) and wake next waiter")
     p_rel.add_argument("--ticket", required=True, help="Ticket UUID to release")
-    p_rel.add_argument("--token", default=None, help="Optional lease token check")
+    p_rel.add_argument("--token", required=True, help="Mandatory lease token for ticket owner")
     p_rel.add_argument("--proof", default=None, help="Optional JSON string or path to release proof")
+    p_rel.add_argument("--reconcile", action="store_true", help="Reconcile an expired lease")
     p_rel.set_defaults(func=cmd_release)
 
-    p_reap = sub.add_parser("reap", help="Reclaim dead-holder or TTL-expired stale tickets")
-    p_reap.add_argument("--force-ticket", default=None, help="Force reclaim a specific ticket UUID")
+    p_reap = sub.add_parser("reap", help="Reclaim verified dead-holder or expired stale tickets")
+    p_reap.add_argument("--force-ticket", default=None, help="Force reclaim a specific ticket UUID (human-only)")
+    p_reap.add_argument("--disposition-file", default=None, help="Human-approved signed disposition JSON for --force-ticket")
     p_reap.add_argument("--no-promote", action="store_true", help="Do not auto-promote next waiting ticket")
     p_reap.add_argument("--json", action="store_true", help="Emit JSON report")
     p_reap.set_defaults(func=cmd_reap)
 
-    p_unlock = sub.add_parser("unlock", help="Manually unlock a ticket ID or resource name")
+    p_unlock = sub.add_parser("unlock", help="Unlock own ticket (--token / 3-tuple) or expired stale lease")
     p_unlock.add_argument("target", help="Ticket UUID or resource name (e.g. word-zotero)")
     p_unlock.add_argument("--token", default=None, help="Matching lease token to unlock active ticket without --force")
-    p_unlock.add_argument("--force", action="store_true", help="Bypass live holder/probe check when forced by human")
+    p_unlock.add_argument("--task-id", default=None, help="Owner task_id (required when cancelling WAITING ticket)")
+    p_unlock.add_argument("--workspace-uuid", default=None, help="Owner workspace_uuid (required when cancelling WAITING ticket)")
+    p_unlock.add_argument("--surface-uuid", default=None, help="Owner surface_uuid (required when cancelling WAITING ticket)")
+    p_unlock.add_argument("--force", action="store_true", help="Human-only override requiring interactive TTY or --disposition-file")
+    p_unlock.add_argument("--disposition-file", default=None, help="Human-approved signed disposition JSON for --force")
     p_unlock.add_argument("--reason", default="HUMAN_CLI_UNLOCK", help="Audit reason recorded in release_proof")
     p_unlock.add_argument("--no-promote", action="store_true", help="Do not promote next waiting ticket")
     p_unlock.set_defaults(func=cmd_unlock)
+
+    p_cancel = sub.add_parser("cancel", help="Cancel own WAITING ticket (requires exact 3-tuple owner match)")
+    p_cancel.add_argument("--ticket", required=True, help="Waiting ticket UUID")
+    p_cancel.add_argument("--task-id", default=None)
+    p_cancel.add_argument("--workspace-uuid", default=None)
+    p_cancel.add_argument("--surface-uuid", default=None)
+    p_cancel.add_argument("--force", action="store_true", help="Human-only override requiring interactive TTY or --disposition-file")
+    p_cancel.add_argument("--disposition-file", default=None, help="Human-approved signed disposition JSON for --force")
+    p_cancel.add_argument("--reason", default="CANCELLED_BY_OWNER")
+    p_cancel.set_defaults(func=cmd_cancel)
 
     p_init = sub.add_parser("init-spec", help="Generate a starter run.json specification")
     p_init.add_argument("--output", required=True, help="Output path for starter run.json")

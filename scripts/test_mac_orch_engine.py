@@ -26,6 +26,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import mac_orch  # noqa: E402
+import install_mac_orch  # noqa: E402
 from orch import drivers  # noqa: E402
 from orch import engine  # noqa: E402
 import resource_broker  # noqa: E402
@@ -284,7 +285,7 @@ class HerdrAndControlDriversTests(unittest.TestCase):
         self.assertIn("-c model_reasoning_effort=high", cx_cmd)
         self.assertIn("-c approval_policy=never", cx_cmd)
         self.assertIn("-c sandbox_mode=workspace-write", cx_cmd)
-        self.assertIn("--dangerously-bypass-hook-trust", cx_cmd)
+        self.assertNotIn("--dangerously-bypass-hook-trust", cx_cmd)
         self.assertIn("'Fix parser edge case'", cx_cmd)
 
         # Missing Codex initial prompt must fail deterministically per R3 rule
@@ -727,6 +728,12 @@ class MacOrchCliTests(unittest.TestCase):
         self.assertIn("locks", parsed)
 
     def test_locks_acquire_unlock_reap_and_release_cli(self) -> None:
+        broker_init = resource_broker.Broker(self.broker_root)
+        try:
+            broker_init.register_standard_resources()
+        finally:
+            broker_init.db.close()
+
         rc1, a1_raw, _ = self._run_cli(
             "acquire",
             "--resource",
@@ -764,14 +771,15 @@ class MacOrchCliTests(unittest.TestCase):
         reap_data = json.loads(reap_json)
         self.assertEqual(len(reap_data["reclaimed"]), 1)
         self.assertEqual(len(reap_data["promoted"]), 1)
-        self.assertEqual(reap_data["promoted"][0]["id"], a2["id"])
+        promoted = reap_data["promoted"][0]
+        self.assertEqual(promoted["id"], a2["id"])
 
-        # Release promoted ticket cleanly
-        rc_rel, rel_json, _ = self._run_cli("release", "--ticket", a2["id"])
+        # Release promoted ticket cleanly with mandatory lease token
+        rc_rel, rel_json, _ = self._run_cli("release", "--ticket", a2["id"], "--token", promoted["token"])
         self.assertEqual(rc_rel, 0)
         self.assertEqual(json.loads(rel_json)["released"]["status"], "RELEASED")
 
-        # Also test manual `unlock` subcommand
+        # Owner-authenticated non-forced `unlock --token` subcommand
         _, a3_raw, _ = self._run_cli(
             "acquire",
             "--resource",
@@ -783,7 +791,7 @@ class MacOrchCliTests(unittest.TestCase):
         )
         a3 = json.loads(a3_raw)
         rc_un, un_raw, _ = self._run_cli(
-            "unlock", "rstudio-clauder:default", "--force", "--reason", "CLI_SMOKE_UNLOCK"
+            "unlock", "rstudio-clauder:default", "--token", a3["token"], "--reason", "CLI_SMOKE_UNLOCK"
         )
         self.assertEqual(rc_un, 0)
         self.assertEqual(json.loads(un_raw)["unlocked"]["id"], a3["id"])
@@ -1133,6 +1141,99 @@ class R2HardeningDriversAndStreamJsonTests(unittest.TestCase):
         wait_res = drv.wait_turn(handle, timeout_sec=0.5)
         self.assertEqual(wait_res.status, "timeout")
         self.assertNotEqual(wait_res.status, "completed")
+
+    def test_engine_explicit_resource_registration_and_token_release(self) -> None:
+        repo = self.base / "res_repo"
+        _init_git_repo(repo)
+        broker_dir = self.base / "explicit_broker"
+        state_dir = self.base / "explicit_state"
+
+        # Register standard resources explicitly before running engine
+        b = resource_broker.Broker(broker_dir)
+        try:
+            b.register_standard_resources()
+        finally:
+            b.db.close()
+
+        eng = engine.OrchestratorEngine(
+            state_dir=state_dir,
+            broker_root=broker_dir,
+            enforce_disk_gate=False,
+        )
+        spec = {
+            "run_id": "run-explicit-res",
+            "goal": "Acquire and release explicit standard resource with token.",
+            "repo_root": str(repo),
+            "base_branch": "main",
+            "slices": [
+                {
+                    "slice_id": "s-stata",
+                    "driver": "local_cmd",
+                    "agent_kind": "claude",
+                    "resources": ["stata-workbench:17485"],
+                    "writable_paths": ["done.txt"],
+                    "implement_cmd": f"{sys.executable} -c \"from pathlib import Path; Path('done.txt').write_text('1\\n')\"",
+                    "gate_cmd": "true",
+                }
+            ],
+        }
+        res_state = eng.run_up(spec)
+        self.assertEqual(res_state["status"], "done")
+
+        b_check = resource_broker.Broker(broker_dir)
+        try:
+            snap = b_check.list_locks_snapshot()
+            self.assertEqual(snap["active_count"], 0)
+        finally:
+            b_check.db.close()
+
+    def test_install_mac_orch_check_dry_run_human_gate_and_sandbox_apply(self) -> None:
+        sandbox_home = self.base / "install_sandbox_home"
+        real_home = self.base / "simulated_real_home"
+        real_home.mkdir(parents=True, exist_ok=True)
+        src_script = SCRIPTS_DIR / "mac_orch.py"
+
+        # 1) Read-only --check creates zero files or directories
+        chk = install_mac_orch.check_installation(
+            home_dir=sandbox_home,
+            bin_dir=sandbox_home / ".local/bin",
+            source_script=src_script,
+        )
+        self.assertEqual(chk["status"], "NOT_INSTALLED")
+        self.assertFalse(sandbox_home.exists())
+
+        # 2) Agent environment targeting live real_home without human approval is blocked
+        with self.assertRaises(install_mac_orch.InstallError) as err:
+            install_mac_orch.apply_installation(
+                home_dir=real_home,
+                bin_dir=real_home / ".local/bin",
+                source_script=src_script,
+                real_home=real_home,
+                environ={"HERDR_ENV": "1"},
+                stdin_isatty=True,
+                stdout_isatty=True,
+            )
+        self.assertEqual(err.exception.code, "HUMAN_APPROVAL_REQUIRED")
+
+        # 3) --dry-run CLI performs zero writes
+        out_dry = io.StringIO()
+        with contextlib.redirect_stdout(out_dry):
+            rc_dry = install_mac_orch.main(["--home", str(sandbox_home), "--dry-run"])
+        self.assertEqual(rc_dry, 0)
+        self.assertFalse(json.loads(out_dry.getvalue())["writes_performed"])
+        self.assertFalse(sandbox_home.exists())
+
+        # 4) Isolated sandbox --apply --yes writes wrapper under install.lock & verifies entrypoint smoke
+        out_app = io.StringIO()
+        with contextlib.redirect_stdout(out_app):
+            rc_app = install_mac_orch.main(["--home", str(sandbox_home), "--apply", "--yes"])
+        self.assertEqual(rc_app, 0)
+        receipt = json.loads(out_app.getvalue())
+        self.assertEqual(receipt["status"], "INSTALLED_AND_VERIFIED")
+        self.assertTrue(receipt["evidence_layers"]["file_written"])
+        self.assertTrue(receipt["evidence_layers"]["entrypoint_smoke_passed"])
+        self.assertTrue((sandbox_home / ".local/state/multi-agent-collaboration/install.lock").is_file())
+        self.assertTrue((sandbox_home / ".local/bin/mac-orch").is_file())
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -33,6 +34,9 @@ DEFAULT_DISK_GATE_BIN = default_disk_gate_bin()
 PORT_POOL_START = 18100
 PORT_POOL_END = 18999
 SLICE_SPEC_FILENAME = ".orch-slice.json"
+CLAUDE_LOCAL_SETTINGS_REL = ".claude/settings.local.json"
+WRITE_BOUNDARY_GUARD_PATH = Path(__file__).resolve().with_name("write_boundary_guard.py")
+PRETOOL_MATCHER = "Edit|Write|MultiEdit|NotebookEdit"
 LARGE_EMPIRICAL_SUFFIXES = (".dta", ".rds", ".sav", ".pdf")
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -488,6 +492,59 @@ def _attach_shared_readonly_links(
     return normalized_links, exclude_entries
 
 
+def _wire_worktree_pretool_hook(
+    worktree_path: Path,
+    *,
+    guard_script: Path = WRITE_BOUNDARY_GUARD_PATH,
+) -> Path:
+    """Write `<worktree_path>/.claude/settings.local.json` wiring `PreToolUse` to `write_boundary_guard.py`."""
+    settings_path = worktree_path / CLAUDE_LOCAL_SETTINGS_REL
+    doc: dict[str, Any] = {}
+    if settings_path.is_file():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except (OSError, ValueError):
+            doc = {}
+
+    hooks_root = doc.setdefault("hooks", {})
+    if not isinstance(hooks_root, dict):
+        hooks_root = {}
+        doc["hooks"] = hooks_root
+    pretool_list = hooks_root.setdefault("PreToolUse", [])
+    if not isinstance(pretool_list, list):
+        pretool_list = []
+        hooks_root["PreToolUse"] = pretool_list
+
+    guard_abs = str(guard_script.resolve())
+    cmd_str = f"python3 {shlex.quote(guard_abs)}"
+    already_wired = any(
+        isinstance(entry, dict)
+        and entry.get("matcher") == PRETOOL_MATCHER
+        and any(
+            isinstance(h, dict) and guard_abs in str(h.get("command") or "")
+            for h in (entry.get("hooks") or [])
+        )
+        for entry in pretool_list
+    )
+    if not already_wired:
+        pretool_list.append(
+            {
+                "matcher": PRETOOL_MATCHER,
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cmd_str,
+                    }
+                ],
+            }
+        )
+
+    _atomic_write_json(settings_path, doc)
+    return settings_path
+
+
 def create_slice(
     run_id: str,
     slice_id: str,
@@ -506,6 +563,7 @@ def create_slice(
     port_range: tuple[int, int] = (PORT_POOL_START, PORT_POOL_END),
     port_probe: Callable[[int], bool] | None = None,
     disk_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    wire_pretool_hook: bool = True,
 ) -> SliceSpec:
     """Create an isolated slice workspace (Mode A: git_worktree, Mode B: shared_dir_whitelist)."""
     _validate_identifier(run_id, "run_id")
@@ -561,7 +619,16 @@ def create_slice(
                     wt_path = (resolved_root / ".worktrees" / run_id / slice_id).resolve()
                     wt_path.parent.mkdir(parents=True, exist_ok=True)
 
-                    _ensure_git_excludes(common_dir, ["/.worktrees/", ".worktrees/", SLICE_SPEC_FILENAME])
+                    _ensure_git_excludes(
+                        common_dir,
+                        [
+                            "/.worktrees/",
+                            ".worktrees/",
+                            SLICE_SPEC_FILENAME,
+                            f"/{CLAUDE_LOCAL_SETTINGS_REL}",
+                            CLAUDE_LOCAL_SETTINGS_REL,
+                        ],
+                    )
 
                     if wt_path.exists():
                         raise WorkspaceIsolationError(f"Slice worktree path already exists: {wt_path}")
@@ -583,6 +650,8 @@ def create_slice(
                         )
 
                     wt_resolved = wt_path.resolve()
+                    if wire_pretool_hook:
+                        _wire_worktree_pretool_hook(wt_resolved)
                     if shared_readonly_links:
                         links_map, link_excludes = _attach_shared_readonly_links(
                             wt_resolved, resolved_root, shared_readonly_links
@@ -668,7 +737,7 @@ isolate_slice = create_slice
 
 
 def _managed_paths_for_spec(loaded: SliceSpec) -> set[str]:
-    managed = {SLICE_SPEC_FILENAME}
+    managed = {SLICE_SPEC_FILENAME, CLAUDE_LOCAL_SETTINGS_REL}
     for rel_link in loaded.shared_readonly_links:
         clean = rel_link.strip("/")
         if clean:
@@ -741,6 +810,15 @@ def cleanup_slice_worktree(
             spec_in_wt = wt_path / SLICE_SPEC_FILENAME
             if spec_in_wt.is_file():
                 spec_in_wt.unlink(missing_ok=True)
+            local_settings = wt_path / CLAUDE_LOCAL_SETTINGS_REL
+            if local_settings.is_file():
+                local_settings.unlink(missing_ok=True)
+            claude_dir = wt_path / ".claude"
+            if claude_dir.is_dir():
+                try:
+                    claude_dir.rmdir()
+                except OSError:
+                    pass
 
             common_dir = _git_common_dir(repo_root)
             repo_lock_path = common_dir / "mac-orch-worktree.lock"
@@ -834,6 +912,7 @@ class WorkspaceIsolator:
         shared_readonly_links: Mapping[str, str] | None = None,
         enforce_disk_gate: bool | None = None,
         peak_bytes: int | None = None,
+        wire_pretool_hook: bool = True,
     ) -> SliceSpec:
         return create_slice(
             run_id=run_id,
@@ -850,6 +929,7 @@ class WorkspaceIsolator:
             peak_bytes=self.peak_bytes if peak_bytes is None else peak_bytes,
             disk_gate_bin=self.disk_gate_bin,
             port_range=self.port_range,
+            wire_pretool_hook=wire_pretool_hook,
         )
 
     isolate_slice = create_slice

@@ -685,7 +685,6 @@ class HerdrNativeDriver:
                 "approval_policy=never",
                 "-c",
                 f"sandbox_mode={sandbox_mode}",
-                "--dangerously-bypass-hook-trust",
                 *extra_args,
             ]
             inline_cmd = shlex.join([*base_parts, prompt_text])

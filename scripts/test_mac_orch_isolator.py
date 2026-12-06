@@ -302,6 +302,66 @@ class WorkspaceIsolatorTests(unittest.TestCase):
             self.assertTrue(word_dir.is_dir())
             self.assertTrue((word_dir / "master_outline.md").is_file())
 
+    def test_worktree_local_claude_pretool_hook_wired_and_git_status_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            state_dir = root / "state"
+            _init_temp_git_repo(repo)
+
+            spec = isolator.create_slice(
+                run_id="run-local-hook",
+                slice_id="slice-hook",
+                repo_root=repo,
+                mode="git_worktree",
+                base_ref="main",
+                writable_paths=["src/alpha/**"],
+                readonly_contracts=["contracts/schema.json"],
+                state_dir=state_dir,
+                enforce_disk_gate=False,
+            )
+            wt = Path(spec.worktree_path)
+            local_settings = wt / ".claude" / "settings.local.json"
+            self.assertTrue(local_settings.is_file())
+
+            doc = json.loads(local_settings.read_text(encoding="utf-8"))
+            pretool_entries = doc["hooks"]["PreToolUse"]
+            self.assertEqual(1, len(pretool_entries))
+            self.assertEqual("Edit|Write|MultiEdit|NotebookEdit", pretool_entries[0]["matcher"])
+            hook_cmd = pretool_entries[0]["hooks"][0]["command"]
+            self.assertIn(str(GUARD_SCRIPT.resolve()), hook_cmd)
+
+            # Worktree git status must stay completely clean via git info/exclude
+            st = subprocess.run(
+                ["git", "-C", str(wt), "-c", "core.excludesFile=", "status", "--porcelain", "--untracked-files=normal"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=True,
+            )
+            self.assertEqual("", st.stdout.strip())
+
+            # Non-forced cleanup removes .claude/settings.local.json and the worktree cleanly
+            cleaned = isolator.cleanup_slice_worktree(spec, force=False, state_dir=state_dir)
+            self.assertTrue(cleaned["cleaned"])
+            self.assertFalse(wt.exists())
+
+            # Opt-out wire_pretool_hook=False skips creating settings.local.json
+            spec_no_hook = isolator.create_slice(
+                run_id="run-local-hook",
+                slice_id="slice-no-hook",
+                repo_root=repo,
+                mode="git_worktree",
+                base_ref="main",
+                writable_paths=["src/alpha/**"],
+                state_dir=state_dir,
+                enforce_disk_gate=False,
+                wire_pretool_hook=False,
+            )
+            wt_no_hook = Path(spec_no_hook.worktree_path)
+            self.assertFalse((wt_no_hook / ".claude" / "settings.local.json").exists())
+            isolator.cleanup_slice_worktree(spec_no_hook, force=False, state_dir=state_dir)
+
 
 class WriteBoundaryGuardSubprocessTests(unittest.TestCase):
     def test_noop_when_slice_spec_env_unset(self) -> None:

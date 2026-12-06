@@ -41,11 +41,11 @@ WORD_SIX_ZERO_REQUIREMENTS: dict[str, Any] = {
 
 
 def _probe_flock_nonblocking(lock_path: Path) -> tuple[bool, str]:
-    """Return (is_free, reason) without creating parent directories if absent."""
+    """Return (is_free, reason) read-only without creating files or mutating mtimes."""
     if not lock_path.exists():
         return True, "LOCK_FILE_ABSENT"
     try:
-        with lock_path.open("a+b") as handle:
+        with lock_path.open("rb") as handle:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -623,14 +623,83 @@ def probe_tcp_port(port: int) -> dict[str, Any]:
         }
 
 
+def probe_cmux_surface_uuid(
+    surface_uuid: str,
+    *,
+    cmux_bin: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout: float = 2.5,
+) -> dict[str, Any]:
+    """Read-only cmux surface lookup using ``--id-format uuids``.
+
+    Note: ``cmux tree --json`` omits UUIDs unless ``--id-format uuids`` (or
+    ``both``) is passed, and an outer cmux surface may host a multi-pane Herdr
+    daemon or detached job. Surface absence NEVER proves a task is dead.
+    """
+    suuid = str(surface_uuid or "").strip()
+    if not suuid:
+        return {
+            "surface_uuid": "",
+            "observed": False,
+            "tty_alive": None,
+            "task_liveness_inferred": False,
+            "reason": "EMPTY_SURFACE_UUID",
+        }
+    binary = (cmux_bin or os.environ.get("MAC_ORCH_CMUX_BIN") or "/opt/homebrew/bin/cmux").strip()
+    try:
+        proc = runner(
+            [binary, "--id-format", "uuids", "tree", "--all", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "surface_uuid": suuid,
+            "observed": False,
+            "tty_alive": None,
+            "task_liveness_inferred": False,
+            "reason": f"CMUX_UNAVAILABLE:{exc}",
+        }
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return {
+            "surface_uuid": suuid,
+            "observed": False,
+            "tty_alive": None,
+            "task_liveness_inferred": False,
+            "reason": f"CMUX_TREE_EXIT_{proc.returncode}",
+        }
+    raw_out = proc.stdout
+    observed = suuid.lower() in raw_out.lower()
+    tty_name = None
+    tty_alive = None
+    try:
+        parsed = json.loads(raw_out)
+        text_blob = json.dumps(parsed)
+        observed = suuid.lower() in text_blob.lower()
+    except json.JSONDecodeError:
+        pass
+    return {
+        "surface_uuid": suuid,
+        "observed": observed,
+        "tty": tty_name,
+        "tty_alive": tty_alive,
+        "task_liveness_inferred": False,
+        "reason": "SURFACE_UUID_PRESENT" if observed else "SURFACE_UUID_NOT_OBSERVED_DOES_NOT_PROVE_TASK_DEAD",
+    }
+
+
 def default_resource_Specs(
     *,
     broker_root: str | Path | None = None,
     word_lock_path: str | Path | None = None,
+    stata_lock_path: str | Path | None = None,
+    rstudio_lock_path: str | Path | None = None,
     stata_port: int = 17485,
     rstudio_session: str = "default",
 ) -> list[dict[str, Any]]:
-    """Return canonical standard resource specs for idempotent Broker registration.
+    """Return canonical standard resource specs for explicit Broker registration.
 
     When ``broker_root`` is a non-global isolated test directory and
     ``word_lock_path`` is not explicitly provided, ``word-zotero`` maps its OS
@@ -651,16 +720,19 @@ def default_resource_Specs(
     else:
         resolved_word_lock = DEFAULT_WORD_LOCK_PATH.expanduser().resolve()
 
+    stata_locks = [str(Path(stata_lock_path).expanduser().resolve())] if stata_lock_path else []
+    rstudio_locks = [str(Path(rstudio_lock_path).expanduser().resolve())] if rstudio_lock_path else []
+
     return [
         {
             "name": f"stata-workbench:{_parse_port(str(stata_port), 17485)}",
-            "external_locks": [],
+            "external_locks": stata_locks,
             "release_requirements": {},
             "family": "stata-workbench",
         },
         {
             "name": f"rstudio-clauder:{(rstudio_session or 'default').strip() or 'default'}",
-            "external_locks": [],
+            "external_locks": rstudio_locks,
             "release_requirements": {},
             "family": "rstudio-clauder",
         },
@@ -724,6 +796,17 @@ class ResourceAdapterRegistry:
         if resource.startswith("tcp-port:"):
             _, _, suffix = resource.partition(":")
             return probe_tcp_port(_parse_port(suffix))
+
+        if resource.startswith("nlm-account:"):
+            return {
+                "resource": resource,
+                "family": "nlm-account",
+                "state": "UNKNOWN",
+                "idle": False,
+                "safe_to_reclaim": False,
+                "reason": "NLM_ACCOUNT_REQUIRES_TERMINAL_RECEIPT",
+                "details": {},
+            }
 
         return {
             "resource": resource,
