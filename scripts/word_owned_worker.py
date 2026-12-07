@@ -8,11 +8,13 @@ must be passed; a different lock namespace is not a supported configuration.
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
+import threading
 import time
 import uuid
 
@@ -139,6 +141,39 @@ def timed_context(context, boundaries, name):
     marks['exited_ns'] = time.monotonic_ns()
 
 
+def supports_measurement(lock):
+    try:
+        parameter = inspect.signature(lock).parameters.get('measurement')
+    except (TypeError, ValueError):
+        return False
+    return parameter is not None and parameter.kind == inspect.Parameter.KEYWORD_ONLY
+
+
+def measured_word_lock(lock, owner, measurement):
+    """Keep the old runtime call intact unless it explicitly accepts the sink."""
+    if supports_measurement(lock):
+        return lock(owner, measurement=measurement)
+    return lock(owner)
+
+
+def physical_bounds(measurement, context):
+    """Accept only this process's successfully released outer flock interval."""
+    if (measurement.get('schema') != 'word-lock-measurement-v1'
+            or measurement.get('kind') != 'physical' or measurement.get('state') != 'RELEASED'
+            or measurement.get('backend') != 'flock' or measurement.get('clock') != 'monotonic_ns'
+            or measurement.get('pid') != os.getpid() or measurement.get('thread_id') != threading.get_ident()):
+        return None, None
+    ab, aa, rb, ra, lower, upper = (measurement.get(name) for name in (
+        'acquire_before_ns', 'acquire_after_ns', 'release_before_ns', 'release_after_ns',
+        'physical_hold_lower_ns', 'physical_hold_upper_ns'))
+    if (all(type(value) is int for value in (ab, aa, rb, ra, lower, upper))
+            and context['enter_before_ns'] <= ab <= aa <= context['entered_ns']
+            <= context['exit_before_ns'] <= rb <= ra <= context['exited_ns']
+            and lower == rb - aa and upper == ra - ab):
+        return lower, upper
+    return None, None
+
+
 def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
                       focus_lock, focus_identity, observer, native_operation=None):
     """Close/freeze then write one native receipt; offline QA remains outside."""
@@ -162,8 +197,10 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
     boundaries = {}
     # Use the same imported word_runtime instance as ExportSession; its Word
     # lock is reentrant. The caller already validated its original lock mapping.
+    measurement = {}
     with timed_context(existing_focus_lock(focus_lock, focus_identity), boundaries, 'focus'), \
-            timed_context(runtime.word_lock('word-owned:' + session.run_id), boundaries, 'word'):
+            timed_context(measured_word_lock(runtime.word_lock, 'word-owned:' + session.run_id, measurement),
+                          boundaries, 'word'):
         if prepared:
             # Check the bound copy before even the first observer Apple Event,
             # then let native_phase check again at its original native boundary.
@@ -198,9 +235,10 @@ def run_bound_session(session, *, task_id, ticket, token, contract, runtime,
     for marks in boundaries.values():
         marks['held_lower_bound_ns'] = marks['exit_before_ns'] - marks['entered_ns']
         marks['enclosing_upper_bound_ns'] = marks['exited_ns'] - marks['enter_before_ns']
+    lower, upper = physical_bounds(measurement, boundaries['word'])
     timing = dict(schema='word-owned-timing-v1', clock='process_monotonic_ns',
                   pid=os.getpid(), run_id=session.run_id, contexts=boundaries,
-                  physical_flock_duration_ns=None,
+                  physical_flock_duration_ns=None, physical_hold_lower_ns=lower, physical_hold_upper_ns=upper,
                   native_operation=dict(kind='native_phase' if native_operation is None else 'custom_native_operation',
                       started_ns=native_started_ns, returned_ns=native_returned_ns,
                       elapsed_ns=native_returned_ns - native_started_ns),
