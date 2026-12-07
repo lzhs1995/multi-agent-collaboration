@@ -45,3 +45,16 @@ These helpers send nothing, enroll nothing and do not make check-and-send atomic
 
 For task-driven expansion, session reuse and returning idle owned panels, read
 [team capacity and panel lifecycle](references/team-capacity-and-panel-lifecycle.md).
+
+## Deterministic Orchestrator Plane (mac-orch v0.6.0)
+
+Invoke `python3 <repo_or_release>/scripts/mac_orch.py` (an optional `~/.local/bin/mac-orch` wrapper is available only after explicit user-approved `python3 <repo_or_release>/scripts/install_mac_orch.py --apply`) when a multi-file engineering or empirical workflow needs physical Git worktree isolation, collision-free ports, shared runtime resource queuing (`stata-workbench:17485`, `rstudio-clauder:default`, `word-zotero`), and deterministic `gate_cmd` merge gates without burning LLM tokens on coordinator chatter:
+
+- **Single-turn `<50 line` tightly coupled edits**: do them directly in the active session; do not spawn an orchestrated run.
+- **Control-plane driver split (`claude_stream_json` vs `herdr` vs optional `acp`)**:
+  - Use `driver: "claude_stream_json"` (`ClaudeStreamJsonDriver` via `mg cc <station> [-k <key>] -- -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages`) for headless deterministic Claude slices with zero terminal screen-scraping and zero `check-draft` dependency; each `git_worktree` slice automatically wires worktree-local `<worktree>/.claude/settings.local.json` `PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit`) to `write_boundary_guard.py` without touching global `~/.claude/settings.json`. Use `driver: "herdr"` (`HerdrNativeDriver`) for interactive human-shared panes, and `driver: "codex_rpc"` / startup-prompt `mg cx` for Codex.
+  - Keep `driver: "acp"` (`OptionalAcpStdioDriver`) strictly opt-in for native `--acp` adapters such as `agentclientprotocol/codex-acp` (note that `zed-industries/codex-acp` is archived).
+- **Single-instance desktop & statistical runtime leases beyond Erwin Part 2**: unlike stateless code containers where Git worktrees alone suffice, host-singleton empirical runtimes (`word-zotero`, `stata-workbench:17485`, `rstudio-clauder:default`) cannot be duplicated per worktree. Standard resources must be registered explicitly (`mac-orch register-resources` / `resource_broker.py register-standard`, never implicitly on `acquire` or `up`). Agents may ONLY `unlock` or `cancel` their own task's tickets (verified by exact 3-tuple `(task_id, workspace_uuid, surface_uuid)` or lease `token`), NEVER another task's in-flight tickets; `--force` is strictly human-only.
+- **Observability & TTY boundary**: `mac-orch top` is for interactive human TTYs only; agents MUST use `mac-orch status --json` or `mac-orch locks --json` (or bounded `mac-orch top --iterations 1`), plus `init-spec`, `up`, `merge`, `interrupt`, and `rollback-info`.
+- **Hook Trust Governance**: Hook trust dialogs (`Hooks need review`) are strictly human security decisions; agents must report and wait for human authorization, never auto-bypass.
+- Existing in-flight tasks keep their registered controllers, original attempts, and receipts unchanged.
