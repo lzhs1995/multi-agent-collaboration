@@ -1,3 +1,23 @@
+## mac-orch 0.6.1 (repository VERSION stays 0.6.0; message transport unchanged)
+
+- Herdr slices finish only after their turn was seen to start (`working` or new
+  transcript records) and then settled; an agent idle before it picks up the
+  prompt is no longer reported as `completed` (R3-A5). No start within
+  `turn_start_grace_sec` (120 s) fails as `TURN_NOT_STARTED` /
+  `AGENT_NOT_DETECTED`. herdr 0.9.x `result.agent.agent_status` is parsed.
+- A caller-supplied `pane_id` must be an idle shell (`pane process-info`) and
+  keeps its name; panes created by mac-orch are still labelled.
+- `max_turns` is real and defaults to 1: with more, a failed gate's output goes
+  back to the same agent as the next turn (R3-A9).
+- Gateway outages are not re-sent: the slice stops `blocked`/`GATEWAY_OUTAGE`
+  with locks released and worktree kept. New manual `mac-orch resume --run
+  <run_id> [--slice <id>] [--spec run.json]` re-runs unfinished slices in their
+  own worktrees; `up` saves the plan to `runs/<run_id>/PLAN.json` (0600).
+- The merge queue skips its gate when the rebased tree equals the tree that
+  passed the same gate earlier in the run (`gate_reused`).
+- `herdr-ref` covers every running Herdr session (`g` in the picker,
+  cross-session refs, `reload-all`).
+
 ## v0.5.0+ Selective Maintenance Port (PR #109; transport VERSION retained at 0.4.79)
 
 - Keep repository `VERSION` at `0.4.79` on the `v0.5.0` unified Herdr × cmux line

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-LLM-token downward harness drivers for mac-orch v0.6.0.
+"""Zero-LLM-token downward harness drivers for mac-orch v0.6.1.
 
 Implements Erwin's pragmatic control-plane split:
 1. Primary native control plane (`HerdrNativeDriver` + `CodexControlDriver`):
@@ -54,6 +54,10 @@ DEFAULT_MAGPIE_STATIONS: tuple[tuple[str, int], ...] = (
 
 PROTECTED_LIVE_SESSIONS: frozenset[str] = frozenset({"c3-ppt-gram", "c4-multiagent"})
 MAX_CANONICAL_PTY_COMMAND_BYTES = 700
+# A cold `mg cx` start (station, MCP servers) can take well over a minute before the first turn.
+DEFAULT_TURN_START_GRACE_SEC = 120.0
+TURN_START_POLL_SEC = 1.0
+TURN_START_RETRY_SLEEP_SEC = 0.25
 
 GATEWAY_OUTAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("HTTP_503", re.compile(r"\b(?:HTTP[/ ]1\.[01]\s+503|status(?:\s+code)?\s*[:=]\s*503|503\s+Service\s+Unavailable)\b", re.I)),
@@ -817,6 +821,26 @@ class HerdrNativeDriver:
             compose_report=last,
         )
 
+    def _require_idle_shell_pane(self, session: str, pane_id: str) -> dict[str, Any]:
+        """Refuse a pane whose foreground process group is not its own shell (agent or job running)."""
+        info = self._herdr_json(session, ["pane", "process-info", "--pane", pane_id])
+        proc_info = (info.get("result") or {}).get("process_info") or {}
+        shell_pid = proc_info.get("shell_pid")
+        fg_group = proc_info.get("foreground_process_group_id")
+        if not shell_pid or fg_group != shell_pid:
+            names = [
+                str(p.get("name") or "?")
+                for p in (proc_info.get("foreground_processes") or [])
+                if isinstance(p, dict)
+            ][:5]
+            raise DriverError(
+                "EXTERNAL_PANE_BUSY",
+                f"Pane {session} {pane_id} is not an idle shell (foreground: {', '.join(names) or 'unknown'}); "
+                "refusing to type a launch command into it.",
+                foreground=names,
+            )
+        return proc_info
+
     def spawn_slice(
         self,
         slice_spec: dict[str, Any],
@@ -857,7 +881,11 @@ class HerdrNativeDriver:
         pane_id = str(slice_spec.get("pane_id") or "")
         owned_pane = False
 
-        if not pane_id:
+        if pane_id:
+            # `pane run` types the launch command into the pane, so a caller-supplied pane must be
+            # an idle shell; a running agent or job there belongs to someone else (R3-A5).
+            self._require_idle_shell_pane(session, pane_id)
+        else:
             if topology == "workspace":
                 ws_label = str(slice_spec.get("workspace_label") or f"orch-{run_id[:12]}")
                 created = self._herdr_json(
@@ -913,13 +941,16 @@ class HerdrNativeDriver:
 
         role_tag = str(slice_spec.get("role_tag") or f"SLICE-{kind.upper()}")
         duty = str(slice_spec.get("duty") or slice_id)
-        pane_label = f"[{slice_id}] {role_tag} · {duty}"[:34]
-        self._herdr_cmd(session, ["pane", "rename", pane_id, pane_label])
+        if owned_pane:
+            # A caller-supplied pane keeps the name its owner gave it.
+            pane_label = f"[{slice_id}] {role_tag} · {duty}"[:34]
+            self._herdr_cmd(session, ["pane", "rename", pane_id, pane_label])
 
         metadata: dict[str, Any] = {
             "owned_pane": owned_pane,
             "role_tag": role_tag,
             "duty": duty,
+            "turn_start_grace_sec": float(slice_spec.get("turn_start_grace_sec") or DEFAULT_TURN_START_GRACE_SEC),
         }
 
         if kind == "agy":
@@ -954,6 +985,14 @@ class HerdrNativeDriver:
         transcript_path = str(slice_spec.get("transcript_path") or "")
         if not transcript_path:
             transcript_path = self.watcher.locate_latest_transcript(kind, cwd=cwd)
+        # Records already in the file predate this slice's prompt; only later ones count for
+        # turn-start evidence and gateway/safety detection.
+        transcript_offset = 0
+        if transcript_path:
+            try:
+                transcript_offset = Path(transcript_path).stat().st_size
+            except OSError:
+                transcript_offset = 0
 
         return SliceHandle(
             run_id=run_id,
@@ -970,7 +1009,7 @@ class HerdrNativeDriver:
             pid=slice_spec.get("pid"),
             pgid=slice_spec.get("pgid"),
             transcript_path=transcript_path,
-            transcript_offset=0,
+            transcript_offset=transcript_offset,
             station=str(slice_spec.get("station") or ""),
             launch_command=launch_cmd,
             env=env_map,
@@ -991,53 +1030,71 @@ class HerdrNativeDriver:
         return {"submitted": True, "target": target, "compose_report": report, "herdr": res}
 
     def wait_turn(self, handle: SliceHandle, *, timeout_sec: float = 120.0) -> TurnResult:
+        """Wait for the turn started by the last prompt to finish.
+
+        `herdr agent wait` without `--until` matches an idle agent at once, even one that has not
+        picked up the prompt yet (R3-A5). The wait therefore has two phases: the turn must first be
+        seen to start (herdr reports `working`, or the transcript gains records after the baseline),
+        then the agent must settle (`idle` / `done` / `blocked`). Screen changes are not counted as a
+        start because a CLI drawing its TUI on launch changes the screen too. Without a start inside
+        `turn_start_grace_sec` the result is status=error with TURN_NOT_STARTED (or AGENT_NOT_DETECTED
+        when herdr never recognised an agent in the pane), never `completed`.
+        """
         t0 = time.monotonic()
         deadline = t0 + max(0.5, float(timeout_sec))
+        grace = float((handle.metadata or {}).get("turn_start_grace_sec") or DEFAULT_TURN_START_GRACE_SEC)
         target = handle.pane_id or handle.agent_name
         collected_events: list[dict[str, Any]] = []
         last_tail = ""
+        turn_started = False
+        agent_seen = False
+
+        def _result(status: str, exit_reason: str, *, output_tail: str | None = None, **extra: Any) -> TurnResult:
+            return TurnResult(
+                status=status,
+                exit_reason=exit_reason,
+                output_tail=last_tail if output_tail is None else output_tail,
+                transcript_events=collected_events,
+                elapsed_seconds=round(time.monotonic() - t0, 3),
+                **extra,
+            )
 
         while True:
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
-                return TurnResult(
-                    status="timeout",
-                    exit_reason="WAIT_TURN_DEADLINE_EXCEEDED",
-                    output_tail=last_tail,
-                    transcript_events=collected_events,
-                    elapsed_seconds=round(time.monotonic() - t0, 3),
-                )
+                return _result("timeout", "WAIT_TURN_DEADLINE_EXCEEDED")
+            if not turn_started and now - t0 >= grace:
+                return _result("error", "TURN_NOT_STARTED" if agent_seen else "AGENT_NOT_DETECTED")
 
-            chunk_ms = max(200, int(min(15.0, remaining) * 1000))
-            wait_proc = self._herdr_cmd(
-                handle.herdr_session,
-                ["agent", "wait", target, "--timeout", str(chunk_ms)],
-                timeout=min(20.0, remaining + 5.0),
-            )
+            if turn_started:
+                until = ("idle", "done", "blocked")
+                chunk = min(15.0, remaining)
+            else:
+                until = ("working", "blocked")
+                chunk = min(TURN_START_POLL_SEC, remaining, grace - (now - t0))
+            wait_args = ["agent", "wait", target]
+            for state in until:
+                wait_args.extend(["--until", state])
+            wait_args.extend(["--timeout", str(max(200, int(chunk * 1000)))])
+            wait_proc = self._herdr_cmd(handle.herdr_session, wait_args, timeout=min(20.0, remaining + 5.0))
 
             if handle.transcript_path:
                 polled = self.watcher.poll(handle.transcript_path, handle.transcript_offset)
                 handle.transcript_offset = polled["offset"]
                 collected_events.extend(polled["events"])
+                if polled["events"]:
+                    turn_started = True
                 if polled["last_text"]:
                     last_tail = polled["last_text"]
                 if polled["gateway_error"]:
-                    return TurnResult(
-                        status="gateway_outage",
-                        exit_reason=f"TRANSCRIPT_{polled['gateway_error']}",
-                        output_tail=last_tail,
+                    return _result(
+                        "gateway_outage",
+                        f"TRANSCRIPT_{polled['gateway_error']}",
                         gateway_error=polled["gateway_error"],
-                        transcript_events=collected_events,
-                        elapsed_seconds=round(time.monotonic() - t0, 3),
                     )
                 if polled["safety_stop"]:
-                    return TurnResult(
-                        status="safety_stop",
-                        exit_reason=polled["safety_stop"],
-                        output_tail=last_tail,
-                        transcript_events=collected_events,
-                        elapsed_seconds=round(time.monotonic() - t0, 3),
-                    )
+                    return _result("safety_stop", polled["safety_stop"])
 
             if wait_proc.returncode == 0:
                 payload: dict[str, Any] = {}
@@ -1046,6 +1103,8 @@ class HerdrNativeDriver:
                 except json.JSONDecodeError:
                     payload = {}
                 result_obj = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+                # herdr 0.9.x nests the state as result.agent.agent_status.
+                agent_obj = result_obj.get("agent") if isinstance(result_obj.get("agent"), dict) else {}
                 err_obj = payload.get("error") if isinstance(payload.get("error"), dict) else {}
                 err_code = str(err_obj.get("code") or "").lower()
                 wait_reason = str(
@@ -1055,29 +1114,40 @@ class HerdrNativeDriver:
                     or ""
                 ).lower()
                 raw_status = str(
-                    result_obj.get("agent_status")
+                    agent_obj.get("agent_status")
+                    or result_obj.get("agent_status")
                     or result_obj.get("status")
                     or ""
                 ).lower()
+                agent_seen = True
 
-                # Never conflate an `agent wait` timeout, stall, or still-working state with `completed`.
-                is_wait_timeout = (
+                # Never conflate an `agent wait` timeout or stall with `completed`.
+                timeout_words = {"timeout", "timed_out", "agent_prompt_stalled", "stalled"}
+                if (
                     bool(result_obj.get("timed_out"))
-                    or err_code in {"timeout", "timed_out", "agent_prompt_stalled", "stalled"}
-                    or wait_reason in {"timeout", "timed_out", "agent_prompt_stalled", "stalled"}
-                    or raw_status in {"timeout", "timed_out", "agent_prompt_stalled", "stalled", "working"}
-                )
-                if is_wait_timeout:
-                    if time.monotonic() >= deadline:
-                        return TurnResult(
-                            status="timeout",
-                            exit_reason="HERDR_AGENT_WAIT_TIMEOUT",
-                            output_tail=last_tail,
-                            transcript_events=collected_events,
-                            elapsed_seconds=round(time.monotonic() - t0, 3),
-                            raw=payload,
-                        )
+                    or err_code in timeout_words
+                    or wait_reason in timeout_words
+                    or raw_status in timeout_words
+                ):
                     self.sleep_fn(0.05)
+                    continue
+
+                if raw_status == "working":
+                    turn_started = True
+                    continue
+
+                if raw_status == "blocked":
+                    read_proc = self._herdr_cmd(
+                        handle.herdr_session,
+                        ["pane", "read", handle.pane_id, "--source", "recent-unwrapped", "--lines", "40"],
+                    )
+                    if read_proc.returncode == 0 and read_proc.stdout.strip():
+                        last_tail = read_proc.stdout.strip()[-1200:]
+                    return _result("blocked", "AGENT_BLOCKED_ON_INPUT", raw=payload)
+
+                if not turn_started:
+                    # Idle before the prompt was picked up: that is the old turn, not ours.
+                    self.sleep_fn(TURN_START_RETRY_SLEEP_SEC)
                     continue
 
                 agent_state = raw_status or "idle"
@@ -1087,43 +1157,23 @@ class HerdrNativeDriver:
                 )
                 if read_proc.returncode == 0 and read_proc.stdout.strip():
                     last_tail = read_proc.stdout.strip()[-1200:]
-                if agent_state == "blocked":
-                    return TurnResult(
-                        status="blocked",
-                        exit_reason="AGENT_BLOCKED_ON_INPUT",
-                        output_tail=last_tail,
-                        transcript_events=collected_events,
-                        elapsed_seconds=round(time.monotonic() - t0, 3),
-                        raw=payload,
-                    )
-                return TurnResult(
-                    status="completed",
-                    exit_reason=f"SETTLED_{str(agent_state).upper()}",
-                    output_tail=last_tail,
-                    transcript_events=collected_events,
-                    elapsed_seconds=round(time.monotonic() - t0, 3),
-                    raw=payload,
-                )
+                return _result("completed", f"SETTLED_{agent_state.upper()}", raw=payload)
 
             stderr_text = (wait_proc.stderr or wait_proc.stdout or "").strip()
             lower_err = stderr_text.lower()
-            if "timeout" in lower_err or "stalled" in lower_err:
-                if time.monotonic() >= deadline:
-                    return TurnResult(
-                        status="timeout",
-                        exit_reason="HERDR_AGENT_WAIT_TIMEOUT",
-                        output_tail=stderr_text[:600] or last_tail,
-                        transcript_events=collected_events,
-                        elapsed_seconds=round(time.monotonic() - t0, 3),
-                    )
+            if "agent_not_found" in lower_err:
+                if not turn_started:
+                    # A freshly launched CLI is not detected by herdr for its first moments.
+                    self.sleep_fn(TURN_START_RETRY_SLEEP_SEC)
+                    continue
+            elif "timeout" in lower_err or "stalled" in lower_err:
+                agent_seen = True
                 self.sleep_fn(0.05)
                 continue
-            return TurnResult(
-                status="error",
-                exit_reason=f"HERDR_WAIT_ERROR:{wait_proc.returncode}",
+            return _result(
+                "error",
+                f"HERDR_WAIT_ERROR:{wait_proc.returncode}",
                 output_tail=stderr_text[:600] or last_tail,
-                transcript_events=collected_events,
-                elapsed_seconds=round(time.monotonic() - t0, 3),
             )
 
     def _pane_identity(self, handle: SliceHandle) -> dict[str, Any]:
@@ -1641,7 +1691,7 @@ class OptionalAcpStdioDriver:
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientInfo": {"name": "mac-orch", "version": "0.6.0"},
+                    "clientInfo": {"name": "mac-orch", "version": "0.6.1"},
                     "clientCapabilities": {},
                 },
                 timeout_sec=init_timeout,
