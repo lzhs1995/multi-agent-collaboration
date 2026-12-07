@@ -240,11 +240,11 @@ class FairSliceTests(unittest.TestCase):
         def one(path, *_args, **_kwargs):
             visited.append(path.name)
             if path == paths[0]:
-                time.sleep(.5)
+                time.sleep(.8)
             return dict(enrollment=path.name, status='WAITING_REPLY', file_posts=1)
-        with patch.object(scheduler, 'MAX_SWEEP_SECONDS', .2), \
-                patch.object(scheduler, 'MIN_EPISODE_SECONDS', .02), \
-                patch.object(scheduler, 'MAX_EPISODE_SECONDS', .04), \
+        with patch.object(scheduler, 'MAX_SWEEP_SECONDS', .45), \
+                patch.object(scheduler, 'MIN_EPISODE_SECONDS', .03), \
+                patch.object(scheduler, 'MAX_EPISODE_SECONDS', .06), \
                 patch.object(scheduler, '_sweep_one', side_effect=one):
             result = scheduler.sweep(now=1000.)
         self.assertEqual(visited, [p.name for p in paths])
