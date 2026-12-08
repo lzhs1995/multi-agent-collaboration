@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1030" viewBox="0 0 1400 1030">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#374151"/></marker><marker id="ah-dark" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#1f2937"/></marker><marker id="ah-grey" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#6b7280"/></marker><marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"/></marker><marker id="ah-blue" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/></marker><marker id="ah-purple" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/></marker></defs>
+<rect width="1400" height="1030" fill="#ffffff"/>
+<text x="30" y="36" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="bold" fill="#111827" text-anchor="start">multi-agent-collaboration · architecture (main 992b448)</text>
+<text x="30" y="58" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#4b5563" text-anchor="start">The messaging scripts send one bounded prompt and read back evidence. mac-orch 0.6.1 runs isolated slices. Terminals, agents and shared apps stay outside.</text>
+<rect x="40" y="78" width="1320" height="56" rx="8" fill="#f3f4f6" stroke="#4b5563" stroke-width="1.5"/>
+<text x="54" y="104" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Supervisor and executors (existing Codex and Claude Code sessions)</text>
+<text x="54" y="126" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">all read SKILL.md; the supervisor owns scope and acceptance, each executor owns a separate deliverable</text>
+<rect x="30" y="160" width="930" height="372" rx="12" fill="#fafafa" stroke="#6b7280" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="46" y="184" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#4b5563" text-anchor="start">Messaging and evidence</text>
+<rect x="50" y="200" width="400" height="100" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
+<circle cx="70" cy="221" r="12" fill="#15803d"/>
+<text x="70" y="225.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">1</text>
+<text x="90" y="226" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Route</text>
+<text x="64" y="248" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">collaboration_profile.py route</text>
+<text x="64" y="267" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">read-only: Herdr or cmux from the task</text>
+<text x="64" y="286" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">registration, receiver and caller; never sends</text>
+<rect x="530" y="200" width="410" height="100" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
+<circle cx="550" cy="221" r="12" fill="#15803d"/>
+<text x="550" y="225.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">2</text>
+<text x="570" y="226" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Herdr names and drafts</text>
+<text x="544" y="248" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">herdr_roster.py audit · check-draft</text>
+<text x="544" y="267" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">names workspaces, tabs and panes; reads the</text>
+<text x="544" y="286" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">target pane to check that its prompt is empty</text>
+<rect x="50" y="320" width="400" height="110" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<circle cx="70" cy="341" r="12" fill="#6d28d9"/>
+<text x="70" y="345.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">3</text>
+<text x="90" y="346" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Handoff check</text>
+<text x="64" y="368" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">chapter_delta_validator.py</text>
+<text x="64" y="387" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">offline checks of a handoff's delta fields</text>
+<text x="64" y="406" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">and its acceptance state</text>
+<rect x="530" y="320" width="410" height="194" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
+<circle cx="550" cy="341" r="12" fill="#15803d"/>
+<text x="550" y="345.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">4</text>
+<text x="570" y="346" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">cmux delivery and receipts</text>
+<text x="544" y="368" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">cmux_bridge.py submit-text</text>
+<text x="544" y="387" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">binds workspace and surface by UUID</text>
+<text x="544" y="406" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">cmux_direct_input.py</text>
+<text x="544" y="425" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">one literal paste, then one Enter</text>
+<text x="544" y="444" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">cmux_message_journal.py</text>
+<text x="544" y="463" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">a resend or an edited body is refused</text>
+<text x="544" y="482" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">delivery_receipts.py</text>
+<text x="544" y="501" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">native user records, read-only</text>
+<text x="50" y="456" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#4b5563" text-anchor="start">herdr_ref.py copies and resolves pane references;</text>
+<text x="50" y="476" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#4b5563" text-anchor="start">manage_install.py links skills and hooks (dry run</text>
+<text x="50" y="496" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#4b5563" text-anchor="start">by default).</text>
+<rect x="30" y="560" width="930" height="420" rx="12" fill="#fffaf5" stroke="#c2410c" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="46" y="584" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#9a3412" text-anchor="start">mac-orch 0.6.1 (optional; installed by install_mac_orch.py)</text>
+<rect x="50" y="600" width="400" height="100" rx="8" fill="#ffedd5" stroke="#c2410c" stroke-width="1.5"/>
+<circle cx="70" cy="621" r="12" fill="#c2410c"/>
+<text x="70" y="625.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">5</text>
+<text x="90" y="626" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Control plane</text>
+<text x="64" y="648" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">mac_orch.py up · resume · merge</text>
+<text x="64" y="667" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">runs the slices of a run.json plan;</text>
+<text x="64" y="686" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">status board; rollback-info to v0.5.2</text>
+<rect x="530" y="600" width="410" height="100" rx="8" fill="#ffedd5" stroke="#c2410c" stroke-width="1.5"/>
+<circle cx="550" cy="621" r="12" fill="#c2410c"/>
+<text x="550" y="625.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">6</text>
+<text x="570" y="626" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Engine and drivers</text>
+<text x="544" y="648" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">orch/engine.py · orch/drivers.py</text>
+<text x="544" y="667" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">state machine; a Herdr turn or a local command</text>
+<text x="544" y="686" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">per slice; max_turns defaults to 1</text>
+<rect x="50" y="720" width="400" height="116" rx="8" fill="#ffedd5" stroke="#c2410c" stroke-width="1.5"/>
+<circle cx="70" cy="741" r="12" fill="#c2410c"/>
+<text x="70" y="745.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">7</text>
+<text x="90" y="746" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Write boundary</text>
+<text x="64" y="768" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">orch/write_boundary_guard.py</text>
+<text x="64" y="787" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">PreToolUse hook: blocks writes outside</text>
+<text x="64" y="806" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the slice and to read-only contract files</text>
+<rect x="530" y="720" width="410" height="116" rx="8" fill="#ffedd5" stroke="#c2410c" stroke-width="1.5"/>
+<circle cx="550" cy="741" r="12" fill="#c2410c"/>
+<text x="550" y="745.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">8</text>
+<text x="570" y="746" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Worktrees and merges</text>
+<text x="544" y="768" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">orch/workspace_isolator.py</text>
+<text x="544" y="787" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">orch/merge_queue.py</text>
+<text x="544" y="806" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">a git worktree and ports per slice; serial</text>
+<text x="544" y="825" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">rebase, gate, fast-forward merge</text>
+<rect x="50" y="856" width="890" height="100" rx="8" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<circle cx="70" cy="877" r="12" fill="#6d28d9"/>
+<text x="70" y="881.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffffff" text-anchor="middle">9</text>
+<text x="90" y="882" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Shared-resource leases</text>
+<text x="64" y="904" font-family="Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">resource_broker.py · mac_orch.py locks · acquire · release</text>
+<text x="64" y="923" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">queue.sqlite3 leases for Word/Zotero, Stata, RStudio and ports; a lease never expires into ownership</text>
+<text x="64" y="942" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">orch/resource_adapters.py probes whether a resource is healthy and idle (read-only)</text>
+<rect x="990" y="160" width="380" height="820" rx="12" fill="#f8fbff" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="1006" y="184" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#1d4ed8" text-anchor="start">Outside the repository</text>
+<rect x="1010" y="200" width="340" height="100" rx="8" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1024" y="226" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Herdr (herdrdev/herdr)</text>
+<text x="1024" y="248" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">terminal workspaces, tabs and panes;</text>
+<text x="1024" y="267" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">herdr pane read, herdr agent prompt</text>
+<rect x="1010" y="320" width="340" height="90" rx="8" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1024" y="346" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">cmux (manaflow-ai/cmux)</text>
+<text x="1024" y="368" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">terminal app with a socket CLI</text>
+<rect x="1010" y="430" width="340" height="80" rx="8" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1024" y="456" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Agent transcripts</text>
+<text x="1024" y="478" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">Codex and Claude Code session files</text>
+<rect x="1010" y="600" width="340" height="100" rx="8" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1024" y="626" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Herdr panes for slices</text>
+<text x="1024" y="648" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">one agent CLI per slice; the next</text>
+<text x="1024" y="667" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">turn reuses the same agent</text>
+<rect x="1010" y="720" width="340" height="116" rx="8" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1024" y="746" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Git repository</text>
+<text x="1024" y="768" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the project being changed:</text>
+<text x="1024" y="787" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">worktrees, rebases and merges</text>
+<rect x="1010" y="856" width="340" height="100" rx="8" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="1024" y="882" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="bold" fill="#111827" text-anchor="start">Shared applications</text>
+<text x="1024" y="904" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">Word and Zotero, Stata, RStudio,</text>
+<text x="1024" y="923" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">local ports</text>
+<path d="M 300 134 L 300 200" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="310" y="152" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="start">routes a task</text>
+<path d="M 40 134 L 40 650 L 50 650" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="48" y="152" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="start">starts a run</text>
+<path d="M 450 250 L 530 250" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="490" y="242" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle">Herdr</text>
+<path d="M 450 280 L 490 280 L 490 410 L 530 410" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="496" y="345" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="start">cmux</text>
+<rect x="944.1171875" y="230" width="61.765625" height="16" rx="0" fill="#ffffff" stroke="none" stroke-width="0"/>
+<path d="M 940 250 L 1010 250" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="975" y="242" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle">pane read</text>
+<rect x="938.6640625" y="345" width="72.671875" height="16" rx="0" fill="#ffffff" stroke="none" stroke-width="0"/>
+<path d="M 940 365 L 1010 365" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="975" y="357" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle">paste, Enter</text>
+<rect x="950.78125" y="450" width="48.4375" height="16" rx="0" fill="#ffffff" stroke="none" stroke-width="0"/>
+<path d="M 1010 470 L 940 470" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah)"/>
+<text x="975" y="462" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle" font-style="italic">records</text>
+<path d="M 450 650 L 530 650" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="490" y="642" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle">slices</text>
+<rect x="951.546875" y="630" width="46.90625" height="16" rx="0" fill="#ffffff" stroke="none" stroke-width="0"/>
+<path d="M 940 650 L 1010 650" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="975" y="642" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle">prompt</text>
+<path d="M 735 700 L 735 720" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<rect x="964.3359375" y="755" width="21.328125" height="16" rx="0" fill="#ffffff" stroke="none" stroke-width="0"/>
+<path d="M 940 775 L 1010 775" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="975" y="767" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle">git</text>
+<path d="M 450 680 L 490 680 L 490 856" fill="none" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="496" y="849" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="start">leases</text>
+<rect x="952.3359375" y="886" width="45.328125" height="16" rx="0" fill="#ffffff" stroke="none" stroke-width="0"/>
+<path d="M 1010 906 L 940 906" fill="none" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah)"/>
+<text x="975" y="898" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="normal" fill="#374151" text-anchor="middle" font-style="italic">probes</text>
+<rect x="40" y="1000" width="22" height="16" rx="3" fill="#dcfce7" stroke="#15803d" stroke-width="1.5"/>
+<text x="70" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">Messaging scripts</text>
+<rect x="197.96875" y="1000" width="22" height="16" rx="3" fill="#ffedd5" stroke="#c2410c" stroke-width="1.5"/>
+<text x="227.96875" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">mac-orch modules</text>
+<rect x="359.359375" y="1000" width="22" height="16" rx="3" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.5"/>
+<text x="389.359375" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">Checks and records</text>
+<rect x="528.171875" y="1000" width="22" height="16" rx="3" fill="#cffafe" stroke="#0e7490" stroke-width="1.5"/>
+<text x="558.171875" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">External programs and files</text>
+<rect x="739.09375" y="1000" width="22" height="16" rx="3" fill="#f3f4f6" stroke="#4b5563" stroke-width="1.5"/>
+<text x="769.09375" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">People and agents</text>
+<path d="M 899.953125 1008 L 935.953125 1008" stroke="#374151" stroke-width="1.6" marker-end="url(#ah)"/>
+<text x="943.953125" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">runs / sends</text>
+<path d="M 1035.71875 1008 L 1071.71875 1008" stroke="#374151" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#ah)"/>
+<text x="1079.71875" y="1013" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">reads</text>
+</svg>
