@@ -147,6 +147,29 @@ class HerdrTurnBoundaryTests(unittest.TestCase):
         res, _ = self._wait([(0.0, "idle"), (1.0, "working")], timeout=40.0)
         self.assertEqual((res.status, res.exit_reason), ("timeout", "WAIT_TURN_DEADLINE_EXCEEDED"))
 
+    def test_follow_up_turn_ignores_records_written_before_its_prompt(self) -> None:
+        # PR #129 review A1: a late record of turn 1 lands after its wait returned and the agent never
+        # picks up turn 2. Before send_turn moved the baseline, that record counted as turn 2's start.
+        clock = FakeClock()
+        fake = TimelineHerdr(clock, [(0.0, "idle")])
+        drv = drivers.HerdrNativeDriver(herdr_bin="/mock/herdr", mg_bin="mg", runner=fake, sleep_fn=clock.sleep)
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "t.jsonl"
+            transcript.write_text('{"type": "assistant", "message": "turn one"}\n', encoding="utf-8")
+            handle = drivers.SliceHandle(
+                run_id="r", slice_id="s1", driver_kind="herdr", agent_kind="claude", cwd=tmp,
+                herdr_session="orch-work", pane_id="w9:p3", transcript_path=str(transcript),
+                transcript_offset=transcript.stat().st_size, metadata={"turn_start_grace_sec": 10.0},
+            )
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write('{"type": "assistant", "message": "late tail of turn one"}\n')
+            with patch.object(drv, "_wait_composer_empty", return_value={"compose_state": "empty"}), \
+                    patch.object(drivers, "time", types.SimpleNamespace(monotonic=clock.monotonic)):
+                drv.send_turn(handle, "repair turn")
+                self.assertEqual(handle.transcript_offset, transcript.stat().st_size)
+                res = drv.wait_turn(handle, timeout_sec=600.0)
+        self.assertEqual((res.status, res.exit_reason), ("error", "TURN_NOT_STARTED"))
+
 
 def _spawn_runner(calls: list[list[str]], *, foreground: str):
     """Fake herdr for spawn_slice; `foreground` is the pane's foreground program ("zsh" = idle shell)."""
@@ -241,15 +264,16 @@ def outage(cwd: Path) -> drivers.TurnResult:
 class ScriptedDriver:
     """In-process driver: each wait_turn runs the next scripted turn inside the slice worktree."""
 
-    def __init__(self, turns, *, followup: bool = True):
+    def __init__(self, turns, *, followup: bool = True, handle_fields: dict | None = None):
         self.turns = list(turns)
         self.followup = followup
+        self.handle_fields = {"driver_kind": "scripted", "agent_kind": "scripted", **(handle_fields or {})}
         self.prompts: list[str] = []
 
     def spawn_slice(self, slice_spec, *, initial_prompt=None):
         self.prompts.append(str(initial_prompt or ""))
         return drivers.SliceHandle(run_id=str(slice_spec["run_id"]), slice_id=str(slice_spec["slice_id"]),
-                                   driver_kind="scripted", agent_kind="scripted", cwd=str(slice_spec["cwd"]))
+                                   cwd=str(slice_spec["cwd"]), **self.handle_fields)
 
     def send_turn(self, handle, prompt):
         if not self.followup:
@@ -337,6 +361,18 @@ class MaxTurnsTests(_EngineCase):
         self.assertEqual(res["slices"]["s1"]["failure_code"], "GATE_CMD_FAILED")
         self.assertIn("该驱动不能续轮修复（CODEX_COMPOSER_SEND_FORBIDDEN）", res["slices"]["s1"]["blocker_zh"])
 
+    def test_local_cmd_never_runs_the_repair_prompt_as_a_command(self) -> None:
+        # PR #129 review B1: the repair prompt carries raw gate output, and `sh -c` on it ran that output.
+        marker = self.base / "RAN_GATE_OUTPUT"
+        gate = [sys.executable, "-c", f"print('AssertionError:'); print('touch {marker}'); raise SystemExit(1)"]
+        write = [sys.executable, "-c", "open('src/a.py', 'w').write('A = 0\\n')"]
+        item = {**self.slice("s1", "src/a.py", "A = 2", max_turns=2), "implement_cmd": write, "gate_cmd": gate}
+        res = self.engine(factory=lambda spec: drivers.LocalCommandDriver()).run_up(self.spec("r-local", item))
+        sdoc = res["slices"]["s1"]
+        self.assertFalse(marker.exists())
+        self.assertEqual((sdoc["failure_code"], sdoc["turns_used"]), ("GATE_CMD_FAILED", 1))
+        self.assertIn("该驱动不能续轮修复（LOCAL_CMD_NO_FOLLOWUP）", sdoc["blocker_zh"])
+
 
 class GatewayResumeTests(_EngineCase):
     """R3-A9: a gateway outage pauses honestly (no resend); `resume` finishes in the same worktree."""
@@ -365,6 +401,15 @@ class GatewayResumeTests(_EngineCase):
         self.assertIn("write src/a.py", second.prompts[0])
         self.assertEqual(self.main_file("src/a.py"), "A = 2")
         self.assertEqual(isolator.list_port_leases(state_dir=self.base / "state"), {})
+
+    def test_outage_on_a_herdr_pane_says_to_leave_the_old_cli_first(self) -> None:
+        pane = {"driver_kind": "herdr", "herdr_session": "orch-work", "pane_id": "w9:p3"}
+        self.queue["s1"] = [ScriptedDriver([outage], handle_fields=pane)]
+        res = self.engine().run_up(self.spec("r-gw-pane", self.slice("s1", "src/a.py", "A = 2")))
+        self.assertIn(
+            "网关恢复后（先在 orch-work w9:p3 退出原 CLI 或关闭该面板）执行 mac-orch resume --run r-gw-pane --slice s1",
+            res["slices"]["s1"]["blocker_zh"],
+        )
 
     def test_resume_keeps_ready_slices_and_reruns_only_unfinished_ones(self) -> None:
         self.queue["s1"] = [ScriptedDriver([writes("src/a.py", "A = 2\n")])]

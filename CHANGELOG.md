@@ -8,7 +8,10 @@
 - A caller-supplied `pane_id` must be an idle shell (`pane process-info`) and
   keeps its name; panes created by mac-orch are still labelled.
 - `max_turns` is real and defaults to 1: with more, a failed gate's output goes
-  back to the same agent as the next turn (R3-A9).
+  back to the same agent as the next turn (R3-A9). `local_cmd` slices cannot
+  take that turn and fail with `LOCAL_CMD_NO_FOLLOWUP` instead of running the
+  prompt as a shell command. A follow-up Herdr turn only counts transcript
+  records written after its own prompt as its start.
 - Gateway outages are not re-sent: the slice stops `blocked`/`GATEWAY_OUTAGE`
   with locks released and worktree kept. New manual `mac-orch resume --run
   <run_id> [--slice <id>] [--spec run.json]` re-runs unfinished slices in their

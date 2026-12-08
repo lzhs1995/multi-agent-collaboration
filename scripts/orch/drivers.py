@@ -1025,6 +1025,13 @@ class HerdrNativeDriver:
                 "Codex follow-up turns over TUI are disabled when placeholder buffer is unobserved; use startup prompt or CodexControlDriver.",
             )
         report = self._wait_composer_empty(handle.herdr_session, handle.pane_id, timeout_sec=10.0)
+        # Records written before this prompt (late writes of the previous turn, Stop hooks) must
+        # not count as this turn's start in wait_turn.
+        if handle.transcript_path:
+            try:
+                handle.transcript_offset = Path(handle.transcript_path).stat().st_size
+            except OSError:
+                handle.transcript_offset = 0
         target = handle.pane_id or handle.agent_name
         res = self._herdr_json(handle.herdr_session, ["agent", "prompt", target, prompt])
         return {"submitted": True, "target": target, "compose_report": report, "herdr": res}
@@ -1952,13 +1959,12 @@ class LocalCommandDriver:
         )
 
     def send_turn(self, handle: SliceHandle, prompt: str) -> dict[str, Any]:
-        key = self._key(handle.run_id, handle.slice_id)
-        spec = dict(self._specs.get(key) or {"run_id": handle.run_id, "slice_id": handle.slice_id, "cwd": handle.cwd, "env": handle.env})
-        spec["implement_cmd"] = prompt
-        new_handle = self.spawn_slice(spec)
-        handle.pid = new_handle.pid
-        handle.pgid = new_handle.pgid
-        return {"submitted": True, "pid": handle.pid}
+        # A follow-up turn is natural language (the gate repair prompt carries raw gate output);
+        # running it as `sh -c` would execute that output as commands.
+        raise DriverError(
+            "LOCAL_CMD_NO_FOLLOWUP",
+            "LocalCommandDriver runs a fixed command and cannot take follow-up turns.",
+        )
 
     def wait_turn(self, handle: SliceHandle, *, timeout_sec: float = 120.0) -> TurnResult:
         key = self._key(handle.run_id, handle.slice_id)

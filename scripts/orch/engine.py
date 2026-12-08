@@ -825,11 +825,16 @@ class OrchestratorEngine:
             )
         elif turn_res.status == "gateway_outage":
             # No automatic resend (the user handles API retries); locks go back, the worktree stays.
+            pane_hint = (
+                f"（先在 {handle.herdr_session} {handle.pane_id} 退出原 CLI 或关闭该面板）"
+                if handle.driver_kind == "herdr" and handle.pane_id
+                else ""
+            )
             halt = (
                 "blocked",
                 "GATEWAY_OUTAGE",
                 f"网关故障 ({turn_res.gateway_error})：未自动重发，已释放共享资源、保留工作区；"
-                f"网关恢复后执行 mac-orch resume --run {run_id} --slice {sid}",
+                f"网关恢复后{pane_hint}执行 mac-orch resume --run {run_id} --slice {sid}",
             )
         elif turn_res.status == "blocked":
             halt = ("blocked", "AGENT_BLOCKED", "面板等待人工确认或交互输入")
