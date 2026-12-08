@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="700" viewBox="0 0 1400 700">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#374151"/></marker><marker id="ah-dark" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#1f2937"/></marker><marker id="ah-grey" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#6b7280"/></marker><marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"/></marker><marker id="ah-blue" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/></marker><marker id="ah-purple" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/></marker></defs>
+<rect width="1400" height="700" fill="#ffffff"/>
+<text x="30" y="36" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="bold" fill="#111827" text-anchor="start">How multi-agent-collaboration relates to Herdr, cmux and the author's other projects (checked 2026-12-09)</text>
+<rect x="30" y="60" width="1340" height="250" rx="14" fill="#fffbf5" stroke="#c2410c" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="50" y="86" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#9a3412" text-anchor="start">Same author: projects that use this package or sit next to it</text>
+<rect x="30" y="350" width="1340" height="270" rx="14" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="50" y="606" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#475569" text-anchor="start">Other projects: the two terminal programs the transports call; neither is bundled</text>
+<rect x="50" y="104" width="380" height="130" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="66" y="132" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">lzhs1995/thesis-refiner</text>
+<text x="66" y="154" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 0</text>
+<text x="66" y="178" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">pins scripts/resource_broker.py by path</text>
+<text x="66" y="197" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">and SHA-256 for shared NotebookLM</text>
+<text x="66" y="216" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">account leases</text>
+<rect x="500" y="98" width="400" height="142" rx="10" fill="#fff7ed" stroke="#c2410c" stroke-width="3"/>
+<text x="516" y="126" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">This project: multi-agent-collaboration</text>
+<text x="516" y="148" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 0 · not a fork · VERSION 0.6.0</text>
+<text x="516" y="172" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">rules, task records and local tools</text>
+<text x="516" y="191" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">Herdr and cmux transports</text>
+<text x="516" y="210" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">optional mac-orch 0.6.1</text>
+<rect x="950" y="104" width="400" height="130" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="966" y="132" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">lzhs1995/officecli-word-revision</text>
+<text x="966" y="154" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 0</text>
+<text x="966" y="178" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the Word and Zotero layer in</text>
+<text x="966" y="197" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">"Choose the right layer"; no shared code</text>
+<text x="50" y="266" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">Also by the same author, without shared code:</text>
+<text x="50" y="286" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">cross-device-remote, agent-ops-skills-public, runtime-recovery-kit, ccc.</text>
+<rect x="200" y="400" width="440" height="150" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="216" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">herdrdev/herdr</text>
+<text x="216" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">Apache-2.0 · ★ 54,823 · last commit 2026-12-05</text>
+<text x="216" y="474" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">terminal workspaces with tabs and panes;</text>
+<text x="216" y="493" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">herdr agent prompt and herdr pane read</text>
+<text x="216" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">are the calls used here</text>
+<rect x="760" y="400" width="440" height="150" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="776" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">manaflow-ai/cmux</text>
+<text x="776" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">GPL-3.0-or-later (app, CLI) · ★ 29,117 · 2026-12-08</text>
+<text x="776" y="474" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">macOS terminal app with a socket CLI;</text>
+<text x="776" y="493" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">paste, send-key and read-screen</text>
+<text x="776" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">are the calls used here</text>
+<path d="M 430 170 L 500 170" fill="none" stroke="#1f2937" stroke-width="2.6" marker-end="url(#ah-dark)"/>
+<text x="465" y="196" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2937" text-anchor="middle">uses the</text>
+<text x="465" y="213" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2937" text-anchor="middle">broker</text>
+<path d="M 620 240 L 620 330 L 420 330 L 420 400" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#ah-green)"/>
+<text x="432" y="384" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#15803d" text-anchor="start">Herdr transport</text>
+<path d="M 780 240 L 780 330 L 980 330 L 980 400" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#ah-green)"/>
+<text x="992" y="384" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#15803d" text-anchor="start">cmux transport</text>
+<path d="M 30 660 L 70 660" fill="none" stroke="#1f2937" stroke-width="2.6" marker-end="url(#ah-dark)"/>
+<text x="80" y="665" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">same-author project that runs code from this package</text>
+<path d="M 433.375 660 L 473.375 660" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#ah-green)"/>
+<text x="483.375" y="665" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">runtime dependency of a transport (installed separately)</text>
+</svg>

@@ -1,0 +1,25 @@
+Multi-Agent Collaboration
+Copyright (c) 2026 lzhs1995 and contributors
+
+This repository is released under the MIT License; see LICENSE.
+
+It contains no code or binaries from third-party projects. The transports
+call these programs, which are installed separately:
+
+- Herdr (https://github.com/herdrdev/herdr), Apache License 2.0.
+- cmux (https://github.com/manaflow-ai/cmux). Its LICENSE file states
+  GPL-3.0-or-later for the macOS app and CLI and BUSL-1.1 for some server
+  directories.
+
+Codex and Claude Code are separate products and are not included.
+
+README images:
+
+- assets/features-overview.png: six frames of the walkthrough video
+  (https://youtu.be/TQ26dOofnvs), only cropped, scaled and marked. The
+  terminal ran the offline tests of public commit ffe6e00 on synthetic
+  fixtures; a script typed the commands.
+- assets/architecture.svg/.png and assets/related-projects.svg/.png: drawn
+  for this README from the repository's files.
+- assets/logo.svg and assets/workflow.svg: existing artwork; see
+  assets/README.md.

@@ -13,7 +13,7 @@
 
 English · [繁體中文](README.zh-TW.md)
 
-[Watch the demo](#demo) · [Versions](#published-versions-and-transports) · [Start](#start-with-an-inspection) · [Verify](#verify-and-maintain)
+[Watch the demo](#demo) · [Features](#features) · [Architecture](#architecture) · [Versions](#published-versions-and-transports) · [Start](#start-with-an-inspection) · [Verify](#verify-and-maintain) · [Related projects](#related-projects)
 
 </div>
 
@@ -32,6 +32,30 @@ This repository provides collaboration rules, task records and local helpers. Ag
 - [Six offline transport tests (3:03)](https://youtu.be/TQ26dOofnvs)
 
 Six offline tests of the actual transport code with synthetic terminal and transcript fixtures. These examples cover sending and receiving, not a live two-agent handoff or the later reading, reporting and acceptance stages. Both videos are silent and edited, with burned-in Traditional Chinese and English captions.
+
+## Features
+
+<p align="center"><img src="assets/features-overview.png" width="100%" alt="Figure 1: six numbered terminal frames of the offline transport tests. 1 resend gives RECEIPT_EXISTS and an edited body BINDING_CHANGED; 2 a lost paste acknowledgement gives ATTEMPT_EXISTS, then a read-only reconcile; 3 an exact native user record returns read-only evidence; 4 assistant or tool echoes are rejected; 5 a draft or dialog is refused before paste with PROMPT_NOT_EMPTY; 6 a queued paste gets no extra Enter and a recovery key is refused with BUDGET_UNAVAILABLE; each test prints OK"></p>
+<p align="center">Figure 1. Six offline transport tests on synthetic fixtures (frames of the <a href="https://youtu.be/TQ26dOofnvs">walkthrough</a>)</p>
+
+The frames are only cropped, scaled and marked. A script typed the commands. Each test is the real test from public commit `ffe6e00` and uses synthetic terminal and transcript fixtures. The six test files are unchanged on `main` (`992b448`), where the same six tests pass. They cover sending and receipt, not a live two-agent handoff or the later reading, reporting and acceptance stages.
+
+1. **A confirmed send is not repeated.** After one confirmed send, the same body stops with `RECEIPT_EXISTS` and an edited body stops with `BINDING_CHANGED`. The fixture records one paste and one key press in total.
+2. **A lost acknowledgement is not retried.** When the paste reply is lost, a second call stops with `ATTEMPT_EXISTS`, with no repaste and no key. Once a native user record appears, the call reconciles read-only and records `input_operations` 0.
+3. **Receipt needs the native user record.** An exactly matching user record in the transcript returns read-only evidence (path, line and record), and the files are unchanged.
+4. **Echoes are not receipts.** The same record with the role `assistant` or `tool` is rejected as receipt evidence.
+5. **Someone else's draft blocks input.** If the composer holds a draft or a dialog is open, the send is refused before any paste with `PROMPT_NOT_EMPTY`; no events and no keys are sent.
+6. **A queued paste gets no extra Enter.** When the host reports the paste as queued, the send is not confirmed and no extra Enter is sent. A later recovery key is refused with `BUDGET_UNAVAILABLE`.
+
+## Architecture
+
+<p align="center"><a href="assets/architecture.svg"><img src="assets/architecture.png" width="100%" alt="Figure 2: messaging and evidence scripts 1 collaboration_profile.py, 2 herdr_roster.py, 3 chapter_delta_validator.py and 4 cmux_bridge.py with its input, journal and receipt modules; optional mac-orch 0.6.1 with 5 mac_orch.py, 6 the engine and drivers, 7 the write-boundary hook, 8 worktrees and the merge queue, and 9 resource_broker.py; outside the repository, Herdr, cmux, agent transcripts, Herdr panes for slices, the Git repository and shared applications"></a></p>
+<p align="center">Figure 2. Messaging scripts, the optional mac-orch and what stays outside (main 992b448)</p>
+
+Solid arrows run a program or send input; dashed arrows read. The numbers match the boxes. File names are relative to [`scripts/`](scripts/).
+
+- **Messaging and evidence (1–4).** `collaboration_profile.py route` reads the task registration, the receiver and the caller and says whether to use Herdr or cmux; it never sends (1). In Herdr, `herdr_roster.py` names workspaces, tabs and panes and reads the target pane to check that its prompt is empty before an agent sends with `herdr agent prompt` (2). `chapter_delta_validator.py` checks a handoff's delta fields and acceptance state offline (3). For cmux, `cmux_bridge.py` binds the workspace and surface by UUID, `cmux_direct_input.py` pastes once and presses Enter once, `cmux_message_journal.py` refuses a resend or an edited body, and `delivery_receipts.py` reads native user records from the agent transcript without writing (4).
+- **mac-orch 0.6.1, optional (5–9).** `mac_orch.py up` runs the slices of a `run.json` plan (5). The engine gives each slice a Herdr turn or runs a local command; `max_turns` defaults to 1 (6). A PreToolUse hook blocks writes outside the slice (7). Each slice gets its own git worktree and ports, and the merge queue rebases, runs the gate and fast-forwards one slice at a time (8). `resource_broker.py` keeps leases for Word/Zotero, Stata, RStudio and ports in `queue.sqlite3` (9).
 
 ## Choose the right layer
 
@@ -55,6 +79,8 @@ Recorded on **2026-12-05** from the GitHub repository:
 | Latest GitHub Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0), `7409ebf` (2026-11-27) | Herdr and cmux collaboration. Tags `v0.5.1` and `v0.5.2` have no GitHub Release of their own |
 | Transport version | `VERSION` = `0.4.79` | Kept on the v0.5 line on purpose; see the top of [CHANGELOG.md](CHANGELOG.md) |
 | Earlier cmux line | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79), `d1f7848` | macOS cmux transport before the Herdr integration |
+
+Since this table was recorded, `main` has moved to `992b448` (2026-12-08). [#127](https://github.com/lzhs1995/multi-agent-collaboration/pull/127), [#128](https://github.com/lzhs1995/multi-agent-collaboration/pull/128) and [#124](https://github.com/lzhs1995/multi-agent-collaboration/pull/124) added mac-orch 0.6.0, the `herdr-ref` skill and new broker queues; [#129](https://github.com/lzhs1995/multi-agent-collaboration/pull/129) made mac-orch 0.6.1; [#126](https://github.com/lzhs1995/multi-agent-collaboration/pull/126) reports Word lock hold times. `VERSION` on `main` is now `0.6.0`. mac-orch 0.6.1 left the message transport unchanged; see the top of [CHANGELOG.md](CHANGELOG.md). No tag or GitHub Release has been made for these changes. Figures 2 and 3 describe that `main`.
 
 The Herdr development branch linked by earlier versions of this page has been merged through #111. An existing task keeps its registered version, controller and original attempts even when its terminal moves.
 
@@ -99,6 +125,20 @@ Tests use isolated files and mocked terminals. They do not send live prompts. Te
 [Operational history](docs/MAINTENANCE-NOTES.md) · [Delivery contract](references/verified-compose-delivery.md) · [Lessons](references/lessons.md) · [Security](SECURITY.md)
 
 ## Related projects
+
+This repository is not a GitHub fork and copies no code from the projects below. The two transports call Herdr and cmux, which you install separately. Codex and Claude Code are separate products; the package works with sessions you already run.
+
+<p align="center"><a href="assets/related-projects.svg"><img src="assets/related-projects.png" width="100%" alt="Figure 3: thesis-refiner uses this package's resource broker; officecli-word-revision is the Word and Zotero layer; herdrdev/herdr and manaflow-ai/cmux are runtime dependencies of the Herdr and cmux transports"></a></p>
+<p align="center">Figure 3. Herdr, cmux and the author's other projects (checked 2026-12-09)</p>
+
+| Project | Relationship | License | ★ / last commit (UTC) | Used here | Differences |
+| --- | --- | --- | --- | --- | --- |
+| [herdrdev/herdr](https://github.com/herdrdev/herdr) | Transport dependency, installed separately | Apache-2.0 | 54,823 / 2026-12-05 | `herdr_roster.py` reads panes with `herdr pane read`; agents and `orch/drivers.py` send with [`herdr agent prompt`](https://github.com/herdrdev/herdr/blob/fc0f99a5c54e40e60270c4f91c20ebaef03bb924/src/cli/agent/bindings.rs#L262) | Herdr runs the terminal workspaces, tabs and panes the agents live in. This package adds naming, empty-prompt checks, task records and receipts on top |
+| [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | Transport dependency, installed separately (macOS app) | GPL-3.0-or-later for the app and CLI; GitHub shows `NOASSERTION` because some server directories are BUSL-1.1 | 29,117 / 2026-12-08 | `cmux_bridge.py` calls [`paste`](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/CLI/CMUXCLI%2BPaste.swift#L81), `send-key` and [`read-screen`](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/CLI/CMUXCLI%2BSurfaceSelection.swift#L185) | cmux is a Ghostty-based terminal app for coding agents. This package binds each send to a workspace and surface UUID, sends one paste and one Enter, and keeps a journal so an uncertain send is reconciled read-only |
+
+Stars, licenses and last commits were read from the GitHub API on 2026-12-09 at 03:17 Taipei time; the last commit is the newest one on the default branch. The cmux license comes from its [LICENSE](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/LICENSE) file. See [NOTICE](NOTICE).
+
+By the same author: [Thesis Refiner](https://github.com/lzhs1995/thesis-refiner) pins this package's `scripts/resource_broker.py` for shared NotebookLM account leases, and [Office Word Revision](https://github.com/lzhs1995/officecli-word-revision) is the Word and Zotero layer in [Choose the right layer](#choose-the-right-layer). The projects below are also by the same author and share no code with this one:
 
 - [cross-device-remote](https://github.com/lzhs1995/cross-device-remote): runs authorized work on a Windows PC from a Mac agent and brings back verified results.
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public): verified Baidu Netdisk transfers and bounded local disk maintenance.

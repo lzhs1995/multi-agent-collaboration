@@ -13,7 +13,7 @@
 
 [English](README.md) · 繁體中文
 
-[觀看示範](#demo) · [版本](#版本與協作環境) · [先檢查](#先檢查再安裝) · [驗證](#驗證與維護)
+[觀看示範](#demo) · [功能](#features) · [架構](#architecture) · [版本](#版本與協作環境) · [先檢查](#先檢查再安裝) · [驗證](#驗證與維護) · [相關專案](#related-projects)
 
 </div>
 
@@ -34,6 +34,34 @@
 - [六項離線傳輸測試（3:03）](https://youtu.be/TQ26dOofnvs)
 
 以合成終端與轉錄夾具測試實際傳輸程式的六個案例；涵蓋送出與收件，未拍攝真實雙代理交接或後續讀取、回報、驗收階段。兩支影片皆為無聲剪輯版，附繁中／英文燒錄字幕。
+
+<a id="features"></a>
+
+## 功能
+
+<p align="center"><img src="assets/features-overview.png" width="100%" alt="圖 1：六格編號的離線傳輸測試終端畫面。1 重送得 RECEIPT_EXISTS，改過的正文得 BINDING_CHANGED；2 貼上確認遺失得 ATTEMPT_EXISTS，之後唯讀核對；3 完全相符的原生使用者紀錄回傳唯讀證據；4 assistant 或 tool 的回顯被拒；5 有草稿或對話框時在貼上前以 PROMPT_NOT_EMPTY 拒絕；6 貼上被回報為排隊時不補 Enter，之後的補鍵以 BUDGET_UNAVAILABLE 拒絕；每項測試都印出 OK"></p>
+<p align="center">圖 1. 以合成夾具執行的六項離線傳輸測試（取自<a href="https://youtu.be/TQ26dOofnvs">長片</a>畫面，圖內文字為英文）</p>
+
+畫面只經裁切、縮放與標記。命令由腳本輸入。每項都是公開提交 `ffe6e00` 裡的實際測試，使用合成的終端與轉錄夾具。這六個測試檔在 `main`（`992b448`）上沒有改動，六項測試在那裡同樣通過。它們涵蓋送出與收件，不包括真實的雙代理交接，也不包括後續的讀取、回報與驗收。
+
+1. **確認送達後不重送。** 一次確認送達後，同一份正文以 `RECEIPT_EXISTS` 停下，改過的正文以 `BINDING_CHANGED` 停下。夾具總共只記到一次貼上與一次按鍵。
+2. **確認遺失時不重試。** 貼上的回覆遺失時，第二次呼叫以 `ATTEMPT_EXISTS` 停下，不重貼也不按鍵。等原生使用者紀錄出現，呼叫改為唯讀核對，記錄 `input_operations` 為 0。
+3. **收件要看原生使用者紀錄。** 轉錄裡完全相符的使用者紀錄回傳唯讀證據（路徑、行號與紀錄），檔案不變。
+4. **回顯不算收件。** 同一筆紀錄的角色改為 `assistant` 或 `tool` 時，不能當作收件證據。
+5. **別人的草稿會擋下輸入。** 輸入框有草稿或開著對話框時，在任何貼上之前以 `PROMPT_NOT_EMPTY` 拒絕，沒有事件也沒有按鍵。
+6. **排隊中的貼上不補 Enter。** 主機回報貼上在排隊時，送出不算確認，也不補按 Enter；之後的補鍵以 `BUDGET_UNAVAILABLE` 拒絕。
+
+<a id="architecture"></a>
+
+## 架構
+
+<p align="center"><a href="assets/architecture.svg"><img src="assets/architecture.png" width="100%" alt="圖 2：訊息與證據腳本 1 collaboration_profile.py、2 herdr_roster.py、3 chapter_delta_validator.py、4 cmux_bridge.py 及其輸入、日誌與收件模組；選用的 mac-orch 0.6.1：5 mac_orch.py、6 引擎與驅動、7 寫入邊界 hook、8 worktree 與合併佇列、9 resource_broker.py；倉庫外有 Herdr、cmux、agent 轉錄、切片用的 Herdr 面板、Git 倉庫與共用應用"></a></p>
+<p align="center">圖 2. 訊息腳本、選用的 mac-orch 與倉庫外的部分（main 992b448，圖內文字為英文）</p>
+
+實線表示執行程式或送出輸入，虛線表示讀取；編號與方框對應。檔名均相對於 [`scripts/`](scripts/)。
+
+- **訊息與證據（1–4）。** `collaboration_profile.py route` 讀取任務登記、接收端與呼叫端，判斷該用 Herdr 或 cmux，本身不送出（1）。在 Herdr 中，`herdr_roster.py` 為工作區、分頁與面板命名，並在 agent 以 `herdr agent prompt` 送出前讀取目標面板，確認輸入框為空（2）。`chapter_delta_validator.py` 離線檢查交接的差量欄位與驗收狀態（3）。cmux 方面，`cmux_bridge.py` 以 UUID 綁定工作區與 surface，`cmux_direct_input.py` 只貼上一次、按一次 Enter，`cmux_message_journal.py` 拒絕重送或改過的正文，`delivery_receipts.py` 唯讀讀取 agent 轉錄裡的原生使用者紀錄（4）。
+- **mac-orch 0.6.1，選用（5–9）。** `mac_orch.py up` 執行 `run.json` 計畫中的各個切片（5）。引擎為每個切片送出一個 Herdr 回合或執行本機命令；`max_turns` 預設為 1（6）。PreToolUse hook 擋下切片範圍外的寫入（7）。每個切片有自己的 git worktree 與連接埠，合併佇列逐一 rebase、執行檢查並快轉合併（8）。`resource_broker.py` 在 `queue.sqlite3` 管理 Word/Zotero、Stata、RStudio 與連接埠的租約（9）。
 
 ## 三個專案如何配合
 
@@ -57,6 +85,8 @@
 | GitHub 最新 Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0)，`7409ebf`（2026-11-27） | Herdr 與 cmux 協作。tag `v0.5.1`、`v0.5.2` 沒有各自的 GitHub Release |
 | 傳輸版本 | `VERSION` = `0.4.79` | v0.5 線刻意保留，見 [CHANGELOG.md](CHANGELOG.md) 開頭 |
 | 先前的 cmux 線 | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79)，`d1f7848` | Herdr 整合之前的 macOS cmux 通訊 |
+
+記錄上表之後，`main` 已前進到 `992b448`（2026-12-08）。[#127](https://github.com/lzhs1995/multi-agent-collaboration/pull/127)、[#128](https://github.com/lzhs1995/multi-agent-collaboration/pull/128) 與 [#124](https://github.com/lzhs1995/multi-agent-collaboration/pull/124) 加入 mac-orch 0.6.0、`herdr-ref` 技能與新的資源佇列；[#129](https://github.com/lzhs1995/multi-agent-collaboration/pull/129) 升為 mac-orch 0.6.1；[#126](https://github.com/lzhs1995/multi-agent-collaboration/pull/126) 回報 Word 鎖的持有時間。`main` 上的 `VERSION` 現為 `0.6.0`。mac-orch 0.6.1 未改動訊息傳輸，見 [CHANGELOG.md](CHANGELOG.md) 開頭。這些變更沒有新的 tag 或 GitHub Release。圖 2、圖 3 描述的是這個 `main`。
 
 本頁先前連結的 Herdr 開發分支已經由 #111 合入。既有任務保留原版本、控制器及原嘗試；移動終端不會自動遷移任務。
 
@@ -100,7 +130,23 @@ python3 scripts/test_all.py
 
 [維護歷史](docs/MAINTENANCE-NOTES.md) · [交付契約](references/verified-compose-delivery.md) · [經驗](references/lessons.md) · [安全說明](SECURITY.md)
 
+<a id="related-projects"></a>
+
 ## 相關專案
+
+本倉庫不是 GitHub fork，也沒有複製下列專案的程式碼。兩種傳輸會呼叫需另行安裝的 Herdr 與 cmux。Codex 與 Claude Code 是獨立產品，本套件配合你已在執行的工作階段。
+
+<p align="center"><a href="assets/related-projects.svg"><img src="assets/related-projects.png" width="100%" alt="圖 3：thesis-refiner 使用本套件的資源仲裁程式；officecli-word-revision 是 Word 與 Zotero 層；herdrdev/herdr 與 manaflow-ai/cmux 是 Herdr 與 cmux 傳輸的執行期依賴"></a></p>
+<p align="center">圖 3. Herdr、cmux 與同作者的其他專案（核查於 2026-12-09，圖內文字為英文）</p>
+
+| 專案 | 關係 | 授權 | ★ / 最近提交（UTC） | 本倉用到什麼 | 不同之處 |
+| --- | --- | --- | --- | --- | --- |
+| [herdrdev/herdr](https://github.com/herdrdev/herdr) | 傳輸依賴，另行安裝 | Apache-2.0 | 54,823 / 2026-12-05 | `herdr_roster.py` 以 `herdr pane read` 讀取面板；agent 與 `orch/drivers.py` 以 [`herdr agent prompt`](https://github.com/herdrdev/herdr/blob/fc0f99a5c54e40e60270c4f91c20ebaef03bb924/src/cli/agent/bindings.rs#L262) 送出 | Herdr 提供 agent 所在的終端工作區、分頁與面板。本套件在其上加命名、空輸入框檢查、任務紀錄與收件證據 |
+| [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | 傳輸依賴，另行安裝（macOS 應用） | 應用與 CLI 為 GPL-3.0-or-later；部分伺服器目錄為 BUSL-1.1，因此 GitHub 顯示 `NOASSERTION` | 29,117 / 2026-12-08 | `cmux_bridge.py` 呼叫 [`paste`](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/CLI/CMUXCLI%2BPaste.swift#L81)、`send-key` 與 [`read-screen`](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/CLI/CMUXCLI%2BSurfaceSelection.swift#L185) | cmux 是以 Ghostty 為基礎、為 coding agent 設計的終端應用。本套件把每次送出綁到工作區與 surface 的 UUID，只貼上一次、按一次 Enter，並以日誌讓不確定的送出改為唯讀核對 |
+
+星標、授權與最近提交於臺北時間 2026-12-09 03:17 由 GitHub API 讀取；最近提交指預設分支上最新的提交。cmux 的授權取自其 [LICENSE](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/LICENSE) 檔案。另見 [NOTICE](NOTICE)。
+
+同作者的專案：[論文精煉助手](https://github.com/lzhs1995/thesis-refiner) 釘選本套件的 `scripts/resource_broker.py` 管理共用 NotebookLM 帳號租約；[Word 論文修訂工具](https://github.com/lzhs1995/officecli-word-revision) 是[三個專案如何配合](#三個專案如何配合)中的 Word 與 Zotero 層。下列專案也出自同一作者，與本倉庫沒有共用程式碼：
 
 - [cross-device-remote](https://github.com/lzhs1995/cross-device-remote)：讓 Mac 上的 agent 在 Windows 電腦執行已授權工作並取回經校驗的結果。
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
