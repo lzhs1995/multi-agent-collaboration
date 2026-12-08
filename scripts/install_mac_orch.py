@@ -61,7 +61,7 @@ def build_wrapper_script(mac_orch_script: Path, *, python_bin: str | None = None
     py_exe = python_bin or sys.executable
     return (
         "#!/bin/sh\n"
-        "# Installed by scripts/install_mac_orch.py (mac-orch v0.6.0)\n"
+        "# Installed by scripts/install_mac_orch.py (mac-orch v0.6.1)\n"
         f"exec {shlex.quote(str(py_exe))} -I -B {shlex.quote(str(mac_orch_script.resolve()))} \"$@\"\n"
     )
 

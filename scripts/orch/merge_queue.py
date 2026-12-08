@@ -161,6 +161,14 @@ def _rebase_in_progress(worktree_path: Path) -> bool:
     return False
 
 
+def _normalize_gate(gate_cmd: str | Sequence[str] | None) -> str | list[str] | None:
+    if gate_cmd is None or (isinstance(gate_cmd, str) and not gate_cmd.strip()):
+        return None
+    if isinstance(gate_cmd, str):
+        return gate_cmd
+    return [str(part) for part in gate_cmd]
+
+
 class MergeQueue:
     """Serial rebase + gate verification + fast-forward merge queue backed by merge_queue.json."""
 
@@ -246,8 +254,14 @@ class MergeQueue:
         cleanup_on_merge: bool | None = None,
         gate_timeout: float | None = None,
         reset_attempts: bool = False,
+        verified_tree: str | None = None,
+        verified_gate_cmd: str | Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Enqueue or re-enqueue a slice branch for serial rebase, gate check, and fast-forward merge."""
+        """Enqueue or re-enqueue a slice branch for serial rebase, gate check, and fast-forward merge.
+
+        `verified_tree` / `verified_gate_cmd` describe a gate that already passed on exactly that tree
+        in this run; if the rebased branch still has that tree, the same gate is not run again.
+        """
         resolved_repo = Path(repo_root).expanduser().resolve()
         if not resolved_repo.is_dir():
             raise MergeQueueError(f"Repository root does not exist: {resolved_repo}")
@@ -265,13 +279,9 @@ class MergeQueue:
         else:
             do_cleanup = self.cleanup_merged_worktrees
 
-        normalized_gate: str | list[str] | None
-        if gate_cmd is None or (isinstance(gate_cmd, str) and not gate_cmd.strip()):
-            normalized_gate = None
-        elif isinstance(gate_cmd, str):
-            normalized_gate = gate_cmd
-        else:
-            normalized_gate = [str(part) for part in gate_cmd]
+        normalized_gate = _normalize_gate(gate_cmd)
+        normalized_verified_gate = _normalize_gate(verified_gate_cmd)
+        verified_tree_val = str(verified_tree or "")
 
         timeout_val = float(
             self.default_gate_timeout if gate_timeout is None else gate_timeout
@@ -294,6 +304,8 @@ class MergeQueue:
                         existing["worktree_path"] = resolved_wt
                     existing["cleanup_worktree"] = do_cleanup
                     existing["gate_timeout"] = timeout_val
+                    existing["verified_tree"] = verified_tree_val
+                    existing["verified_gate_cmd"] = normalized_verified_gate
                     if reset_attempts:
                         existing["conflict_attempts"] = 0
                     existing["status"] = STATUS_QUEUED
@@ -311,6 +323,8 @@ class MergeQueue:
                 "worktree_path": resolved_wt,
                 "cleanup_worktree": do_cleanup,
                 "gate_timeout": timeout_val,
+                "verified_tree": verified_tree_val,
+                "verified_gate_cmd": normalized_verified_gate,
                 "status": STATUS_QUEUED,
                 "conflict_attempts": 0,
                 "conflicted_files": [],
@@ -634,7 +648,14 @@ class MergeQueue:
                 }
 
             # Rebase succeeded; run verification gate inside rebased slice worktree
-            if gate_cmd is not None:
+            gate_reused = False
+            if gate_cmd is not None and item.get("verified_tree") and item.get("verified_gate_cmd") == gate_cmd:
+                rebased_tree = _run_git(slice_wt, ["rev-parse", "HEAD^{tree}"], check=False).stdout.strip()
+                gate_reused = rebased_tree == item["verified_tree"]
+            if gate_reused:
+                gate_out_tail = f"GATE_REUSED_SAME_TREE {item['verified_tree']}"
+                gate_err_tail = ""
+            elif gate_cmd is not None:
                 rc, out, err = self._run_gate_command(
                     gate_cmd,
                     slice_wt,
@@ -710,6 +731,7 @@ class MergeQueue:
                 "conflicted_files": [],
                 "conflict_diff": "",
                 "gate_returncode": 0 if gate_cmd is not None else None,
+                "gate_reused": gate_reused,
                 "gate_stdout_tail": gate_out_tail,
                 "gate_stderr_tail": gate_err_tail,
                 "worktree_cleaned": cleaned,

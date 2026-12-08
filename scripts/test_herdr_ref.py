@@ -133,15 +133,16 @@ class HerdrRefTests(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertEqual(out, "")
         self.assertIn("AMBIGUOUS", err)
-        self.assertIn("candidate w1:pB", err)
-        self.assertIn("candidate w2:pB", err)
+        # Candidates carry their session so cross-session matches stay distinguishable.
+        self.assertIn("candidate s/w1:pB", err)
+        self.assertIn("candidate s/w2:pB", err)
 
     def test_session_from_inherited_socket_and_herdr_calls_are_read_only(self) -> None:
         calls: list[list[str]] = []
         sock = "/Users/x/.config/herdr/sessions/c4-multiagent/herdr.sock"
         rc, out, _ = run(["resolve", "w1:pB"], {"HERDR_SOCKET_PATH": sock}, runner=fake_herdr(calls=calls))
         self.assertEqual(rc, 0)
-        self.assertTrue(out.startswith("w1:pB\t"))
+        self.assertTrue(out.startswith("c4-multiagent\tw1:pB\t"))
         self.assertEqual({tuple(c[3:5]) for c in calls}, {("pane", "list"), ("agent", "list"), ("tab", "list")})
         self.assertTrue(all(c[1:3] == ["--session", "c4-multiagent"] for c in calls))
 
@@ -164,6 +165,143 @@ class HerdrRefTests(unittest.TestCase):
             rc, out, _ = run(["--session", "s", "copy", "--pane", "w1:pB"])
         self.assertEqual(rc, 0)
         self.assertEqual(captured, [out])
+
+
+def _multi_session_runner():
+    """Fake Herdr with three running sessions plus one stopped session (stopped ones are skipped)."""
+    sessions_table = (
+        "name                 status   directory   socket\n"
+        "default              running  /a          /Users/x/.config/herdr/herdr.sock\n"
+        "c4-multiagent        running  /b          /Users/x/.config/herdr/sessions/c4-multiagent/herdr.sock\n"
+        "stata                running  /c          /Users/x/.config/herdr/sessions/stata/herdr.sock\n"
+        "old-stopped          stopped  /d          /Users/x/.config/herdr/sessions/old-stopped/herdr.sock\n"
+    )
+    session_data = {
+        "default": {
+            "panes": [
+                {"pane_id": "wA:p1", "tab_id": "wA:t1", "agent": "claude", "label": "[T1·L|p1] REV-CC1 · 续跑监控评审"},
+                {"pane_id": "wA:p3", "tab_id": "wA:t1", "label": "[T1·RU|p3] EXE-GK1 · Codex滚动升级"},
+                {"pane_id": "wA:pP", "tab_id": "wA:t5", "label": None, "cwd": "/Users/x/Documents/cnm"},
+            ],
+            "agents": [{"pane_id": "wA:p1", "name": "def-cc1"}],
+            "tabs": [{"tab_id": "wA:t1", "label": "T1"}, {"tab_id": "wA:t5", "label": "T2"}],
+        },
+        "c4-multiagent": {
+            "panes": [
+                {"pane_id": "w1:p1", "tab_id": "w1:t1", "agent": "codex", "label": "[T1·L|p1] SUP-CX1 · 主线"},
+                {"pane_id": "w1:pB", "tab_id": "w1:t6", "agent": "codex", "label": "[T2·LU|pB] SUP-CX(S40) · 维护"},
+                {"pane_id": "w1:pC", "tab_id": "w1:t6", "agent": "claude", "label": "[T2·RU|pC] REV-CC(4297) · 顾问"},
+            ],
+            "agents": [
+                {"pane_id": "w1:p1", "name": "t1-sup-cx1"},
+                {"pane_id": "w1:pB", "name": "t2-sup-s40"},
+                {"pane_id": "w1:pC", "name": "t2-rev-cc4297"},
+            ],
+            "tabs": [{"tab_id": "w1:t1", "label": "T1"}, {"tab_id": "w1:t6", "label": "T2"}],
+        },
+        "stata": {
+            "panes": [
+                {"pane_id": "w1:p5", "tab_id": "w1:t1", "agent": "codex", "label": "[T1·CM|p5] AST-CX3 · CHARLS"},
+                {"pane_id": "w1:p6", "tab_id": "w1:t2", "label": "[T2·FULL|p6] SH · 备用运维终端"},
+            ],
+            "agents": [{"pane_id": "w1:p5", "name": "st-cx3"}],
+            "tabs": [{"tab_id": "w1:t1", "label": "T1"}, {"tab_id": "w1:t2", "label": "T2"}],
+        },
+    }
+    reloaded: list[str] = []
+
+    def runner(argv, **_kwargs):
+        args = list(argv[1:])
+        sess = "default"
+        if len(args) >= 2 and args[0] == "--session":
+            sess, args = args[1], args[2:]
+        if args == ["session", "list"]:
+            return subprocess.CompletedProcess(argv, 0, sessions_table, "")
+        if args == ["config", "check"]:
+            return subprocess.CompletedProcess(argv, 0, "config: ok\n", "")
+        if args == ["server", "reload-config"]:
+            reloaded.append(sess)
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"result": {"status": "applied", "diagnostics": []}}), ""
+            )
+        d = session_data[sess]
+        payload = {
+            ("pane", "list"): {"panes": d["panes"]},
+            ("agent", "list"): {"agents": d["agents"]},
+            ("tab", "list"): {"tabs": d["tabs"]},
+        }.get(tuple(args))
+        if payload is None:
+            raise AssertionError(f"unexpected command: {argv}")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"result": payload}), "")
+
+    return runner, reloaded
+
+
+class HerdrRefMultiSessionTests(unittest.TestCase):
+    def test_default_socket_maps_to_default_session(self) -> None:
+        self.assertEqual(herdr_ref.current_session(None, {"HERDR_SOCKET_PATH": "/Users/x/.config/herdr/herdr.sock"}), "default")
+        self.assertEqual(
+            herdr_ref.current_session(None, {"HERDR_SOCKET_PATH": "/Users/x/.config/herdr/sessions/stata/herdr.sock"}),
+            "stata",
+        )
+
+    def test_unnamed_pane_grok_cli_and_cm_full_positions(self) -> None:
+        runner, _ = _multi_session_runner()
+        def_rows = herdr_ref.collect_panes("default", runner=runner)
+        self.assertEqual(def_rows[1].cli, "grok")
+        self.assertIn("cnm", def_rows[2].label)  # an unnamed pane still gets a non-empty label
+        rc, out, _ = run(["--session", "stata", "resolve", "--tab", "w1:t1", "@CM", "--json"], {}, runner=runner)
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["targets"][0]["pane_id"], "w1:p5")
+        rc2, out2, _ = run(["--session", "stata", "resolve", "--tab", "w1:t2", "@FULL", "--json"], {}, runner=runner)
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads(out2)["targets"][0]["pane_id"], "w1:p6")
+
+    def test_pasted_line_or_block_from_another_session_resolves_there(self) -> None:
+        runner, _ = _multi_session_runner()
+        pasted = '@p5 [session=stata tab=w1:t1 pane=w1:p5 pos=CM cli=codex agent=st-cx3 label="[T1·CM|p5] AST-CX3 · CHARLS"]'
+        rc, out, _ = run(["--session", "c4-multiagent", "resolve", pasted, "--json"], {}, runner=runner)
+        self.assertEqual(rc, 0)
+        res = json.loads(out)["targets"][0]
+        self.assertEqual((res["session"], res["pane_id"]), ("stata", "w1:p5"))
+
+        block = (
+            "@herdr-targets[session=multi]{\n"
+            "  default/wA:p1 | pos=L    | claude | def-cc1       | [T1·L|p1]\n"
+            "  stata/w1:p5   | pos=CM   | codex  | st-cx3        | [T1·CM|p5]\n"
+            "}"
+        )
+        rc2, out2, _ = run(["--session", "c4-multiagent", "resolve", block, "--json"], {}, runner=runner)
+        self.assertEqual(rc2, 0)
+        targets = json.loads(out2)["targets"]
+        self.assertEqual([(t["session"], t["pane_id"]) for t in targets], [("default", "wA:p1"), ("stata", "w1:p5")])
+
+    def test_pick_lists_all_tabs_by_default_and_all_sessions_on_request(self) -> None:
+        runner, _ = _multi_session_runner()
+        # Current tab w1:t6 sorts first (pB, pC), then w1:t1's p1 as row 3.
+        rc, out, _ = run(
+            ["--session", "c4-multiagent", "pick", "--non-interactive", "--select", "1,3", "--no-clipboard"],
+            {"HERDR_ACTIVE_TAB_ID": "w1:t6"},
+            runner=runner,
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("w1:pB", out)
+        self.assertIn("w1:p1", out)
+        rc_all, out_all, _ = run(
+            ["--session", "c4-multiagent", "pick", "--all-sessions", "--non-interactive", "--select", "1,4,7",
+             "--no-clipboard"],
+            {},
+            runner=runner,
+        )
+        self.assertEqual(rc_all, 0)
+        self.assertIn("@herdr-targets[session=multi]", out_all)
+
+    def test_reload_all_reloads_every_running_session_and_skips_stopped(self) -> None:
+        runner, reloaded = _multi_session_runner()
+        rc, out, _ = run(["reload-all", "--json"], {}, runner=runner)
+        self.assertEqual(rc, 0)
+        self.assertEqual(reloaded, ["default", "c4-multiagent", "stata"])
+        self.assertEqual(json.loads(out)["reloaded_count"], 3)
 
 
 if __name__ == "__main__":

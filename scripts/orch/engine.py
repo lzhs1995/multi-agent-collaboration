@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic hybrid workflow state machine for mac-orch v0.6.0.
+"""Deterministic hybrid workflow state machine for mac-orch v0.6.1.
 
 Orchestrates multi-slice runs through deterministic stages:
     contract -> implement -> verify -> blind_review -> merge -> done
@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -50,6 +51,7 @@ WORKFLOW_STAGES: tuple[str, ...] = (
 )
 TERMINAL_HALT_STATES: frozenset[str] = frozenset({"blocked", "failed", "interrupted"})
 TERMINAL_SLICE_STAGES: frozenset[str] = TERMINAL_HALT_STATES | {"done"}
+ACTIVE_SLICE_STATUSES: frozenset[str] = frozenset({"running", "verifying", "reviewing", "merging"})
 DRIVER_REGISTRY: dict[str, Callable[..., drivers.HarnessDriver]] = {
     "herdr": drivers.HerdrNativeDriver,
     "claude_stream_json": drivers.ClaudeStreamJsonDriver,
@@ -58,7 +60,8 @@ DRIVER_REGISTRY: dict[str, Callable[..., drivers.HarnessDriver]] = {
     "local_cmd": drivers.LocalCommandDriver,
 }
 DEFAULT_MAX_PARALLEL = 3
-DEFAULT_MAX_TURNS = 6
+# One turn unless a spec asks for more; extra turns only send a failed gate back to the agent.
+DEFAULT_MAX_TURNS = 1
 DEFAULT_MAX_DURATION_SECONDS = 1800.0
 DEFAULT_GATE_TIMEOUT_SECONDS = 300.0
 DEFAULT_NAMESPACE_UUID = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
@@ -772,10 +775,253 @@ class OrchestratorEngine:
 
         self.store.mutate(run_id, _apply)
 
+    def _reuse_slice_workspace(self, run_id: str, slice_id: str) -> workspace_isolator.SliceSpec | None:
+        """Return the slice's existing workspace spec with a fresh port lease, or None to create a new one."""
+        sdoc = (self.store.load(run_id).get("slices") or {}).get(slice_id) or {}
+        spec_path = str(sdoc.get("spec_path") or "")
+        if not spec_path or not Path(spec_path).is_file():
+            return None
+        loaded = workspace_isolator.SliceSpec.load(spec_path)
+        if loaded.run_id != run_id or loaded.slice_id != slice_id or not Path(loaded.worktree_path).is_dir():
+            return None
+        port = self.isolator.allocate_port(run_id, slice_id)
+        refreshed = workspace_isolator.SliceSpec.from_dict({**loaded.to_dict(), "port": port}, spec_path=loaded.spec_path)
+        workspace_isolator._atomic_write_json(Path(refreshed.spec_path), refreshed.to_dict())
+        return refreshed
+
+    def _await_turn(
+        self,
+        run_id: str,
+        sid: str,
+        drv: Any,
+        handle: drivers.SliceHandle,
+        tickets: Sequence[Mapping[str, Any]],
+        *,
+        t_start: float,
+        max_duration: float,
+    ) -> dict[str, Any] | None:
+        """Wait for the slice's current turn; return the halted slice doc, or None once the turn completed."""
+        remaining = max_duration - (time.monotonic() - t_start)
+        if remaining <= 0:
+            drv.interrupt_slice(handle, escalate_sigterm=True, grace_sec=0.5)
+            self._release_slice_resources(tickets)
+            self._update_slice_state(
+                run_id,
+                sid,
+                stage="failed",
+                status="failed",
+                failure_code="CIRCUIT_BREAKER_MAX_DURATION",
+                blocker_zh=f"时长熔断：运行超过 {max_duration:g}s 上限已强制中断",
+            )
+            return self.store.load(run_id)["slices"][sid]
+
+        turn_res = drv.wait_turn(handle, timeout_sec=remaining)
+        if turn_res.status == "timeout" or time.monotonic() - t_start >= max_duration:
+            drv.interrupt_slice(handle, escalate_sigterm=True, grace_sec=0.5)
+            halt: tuple[str, str, str] | None = (
+                "failed",
+                "CIRCUIT_BREAKER_MAX_DURATION",
+                f"时长熔断：运行超 {max_duration:g}s 已强制中断",
+            )
+        elif turn_res.status == "gateway_outage":
+            # No automatic resend (the user handles API retries); locks go back, the worktree stays.
+            pane_hint = (
+                f"（先在 {handle.herdr_session} {handle.pane_id} 退出原 CLI 或关闭该面板）"
+                if handle.driver_kind == "herdr" and handle.pane_id
+                else ""
+            )
+            halt = (
+                "blocked",
+                "GATEWAY_OUTAGE",
+                f"网关故障 ({turn_res.gateway_error})：未自动重发，已释放共享资源、保留工作区；"
+                f"网关恢复后{pane_hint}执行 mac-orch resume --run {run_id} --slice {sid}",
+            )
+        elif turn_res.status == "blocked":
+            halt = ("blocked", "AGENT_BLOCKED", "面板等待人工确认或交互输入")
+        elif turn_res.status == "interrupted":
+            halt = ("interrupted", "SLICE_INTERRUPTED", "切片已被确定性信号中断")
+        elif turn_res.status in {"safety_stop", "error"}:
+            halt = ("failed", f"IMPLEMENT_{turn_res.status.upper()}", f"执行阶段异常停止：{turn_res.exit_reason}")
+        else:
+            return None
+
+        state, code, zh = halt
+        self._release_slice_resources(tickets)
+        self._update_slice_state(
+            run_id,
+            sid,
+            stage=state,
+            status=state,
+            failure_code=code,
+            blocker_zh=zh,
+            last_turn=turn_res.to_dict(),
+        )
+        return self.store.load(run_id)["slices"][sid]
+
+    def _verify_slice(
+        self,
+        run_id: str,
+        sid: str,
+        slice_plan: Mapping[str, Any],
+        repo_root: Path,
+        wt_path: Path,
+        contract_pins: Mapping[str, str],
+        s_env: Mapping[str, str],
+    ) -> dict[str, Any]:
+        """Check readonly contract pins, then run gate_cmd on the worktree as it stands."""
+        self._update_slice_state(run_id, sid, stage="verify", status="verifying")
+        violations = self._verify_contract_pins(repo_root, wt_path, contract_pins)
+        if violations:
+            return {"ok": False, "retryable": False, "code": "CONTRACT_READONLY_VIOLATION", "violations": violations}
+        gate_cmd = slice_plan.get("gate_cmd")
+        if not gate_cmd:
+            return {"ok": True, "retryable": False, "tree_sha": ""}
+        tree_sha = self._git_tree_sha(wt_path, None) if slice_plan["mode"] == "git_worktree" else ""
+        try:
+            gproc = self._run_shell_or_argv(
+                gate_cmd,
+                cwd=wt_path,
+                env=s_env,
+                timeout_sec=float(slice_plan.get("gate_timeout_seconds") or DEFAULT_GATE_TIMEOUT_SECONDS),
+            )
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "retryable": False, "code": "GATE_CMD_TIMEOUT"}
+        gate_tail = "\n".join(
+            p.strip() for p in (gproc.stdout or "", gproc.stderr or "") if p and p.strip()
+        )[-1200:]
+        self._update_slice_state(run_id, sid, gate_returncode=gproc.returncode, gate_output_tail=gate_tail)
+        if gproc.returncode != 0:
+            return {"ok": False, "retryable": True, "code": "GATE_CMD_FAILED", "returncode": gproc.returncode, "tail": gate_tail}
+        return {"ok": True, "retryable": False, "tree_sha": tree_sha}
+
+    def _fail_verify(
+        self,
+        run_id: str,
+        sid: str,
+        verdict: Mapping[str, Any],
+        *,
+        turns_used: int,
+        max_turns: int,
+        followup_error: str = "",
+    ) -> dict[str, Any]:
+        code = str(verdict["code"])
+        extra: dict[str, Any] = {}
+        if code == "CONTRACT_READONLY_VIOLATION":
+            violations = list(verdict.get("violations") or [])
+            extra["contract_violations"] = violations
+            zh = f"只读契约完整性校验失败：{', '.join(violations[:3])}"
+        elif code == "GATE_CMD_TIMEOUT":
+            zh = "验收门禁命令超时未返回"
+        else:
+            zh = f"验收门禁未通过 (退出码 {verdict.get('returncode')})"
+            if followup_error:
+                zh += f"；该驱动不能续轮修复（{followup_error}）"
+            elif max_turns > 1:
+                zh += f"；已用完 {turns_used}/{max_turns} 轮"
+        self._update_slice_state(run_id, sid, stage="failed", status="failed", failure_code=code, blocker_zh=zh, **extra)
+        return self.store.load(run_id)["slices"][sid]
+
+    @staticmethod
+    def _gate_repair_prompt(verdict: Mapping[str, Any], turn_no: int, max_turns: int) -> str:
+        return (
+            f"[mac-orch 第 {turn_no}/{max_turns} 轮] 验收门禁未通过（退出码 {verdict.get('returncode')}）。"
+            "请只在本切片 writable_paths 内修改，修好后停下等待复验。门禁输出末尾：\n"
+            f"{verdict.get('tail') or '(无输出)'}"
+        )
+
+    @staticmethod
+    def _git_tree_sha(wt_path: Path, rev: str | None) -> str:
+        """Tree id of `rev`; with rev=None, of the worktree as it stands (via a copy of the index)."""
+        if rev is not None:
+            proc = subprocess.run(
+                ["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", rev],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+        index_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "rev-parse", "--path-format=absolute", "--git-path", "index"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        with tempfile.TemporaryDirectory(prefix="mac-orch-tree-") as tmp:
+            tmp_index = Path(tmp) / "index"
+            real_index = Path(index_proc.stdout.strip()) if index_proc.returncode == 0 else None
+            steps: list[list[str]] = [["add", "-A"], ["write-tree"]]
+            if real_index is not None and real_index.is_file():
+                shutil.copy2(real_index, tmp_index)  # keeps stat data, so `add -A` only hashes changed files
+            else:
+                steps.insert(0, ["read-tree", "HEAD"])
+            env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
+            proc: subprocess.CompletedProcess[str] | None = None
+            for args in steps:
+                proc = subprocess.run(
+                    ["git", "-C", str(wt_path), *args], env=env, capture_output=True, text=True, check=False
+                )
+                if proc.returncode != 0:
+                    return ""
+            return proc.stdout.strip() if proc is not None else ""
+
+    def _previous_agent_still_running(self, sdoc: Mapping[str, Any]) -> str:
+        """Non-empty reason when the slice's last Herdr pane still runs a program other than its shell."""
+        handle_doc = sdoc.get("handle")
+        if not isinstance(handle_doc, dict) or handle_doc.get("driver_kind") != "herdr" or not handle_doc.get("pane_id"):
+            return ""
+        handle = drivers.SliceHandle.from_dict(handle_doc)
+        drv = self.driver_factory({"driver": "herdr", "agent_kind": handle.agent_kind})
+        checker = getattr(drv, "_require_idle_shell_pane", None)
+        if checker is None:
+            return ""
+        try:
+            checker(handle.herdr_session, handle.pane_id)
+        except drivers.DriverError as exc:
+            if exc.code == "EXTERNAL_PANE_BUSY":
+                return (
+                    f"上次的 agent 仍在 {handle.herdr_session} {handle.pane_id} 运行，"
+                    "先在该面板退出它（或关闭面板）再 resume，避免两个 agent 同改一个工作区。"
+                )
+        return ""
+
+    def _load_saved_plan(self, run_id: str) -> dict[str, Any]:
+        path = self.store.run_dir(run_id) / "PLAN.json"
+        if not path.is_file():
+            raise EngineError(
+                "RESUME_PLAN_MISSING",
+                f"No saved plan at {path} (run started before v0.6.1); pass the original run.json with --spec.",
+                run_id=run_id,
+            )
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _run_slices(
+        self,
+        plan: Mapping[str, Any],
+        slice_plans: Sequence[Mapping[str, Any]],
+        *,
+        reuse_workspace: bool = False,
+    ) -> None:
+        max_workers = min(int(plan["max_parallel"]), len(slice_plans))
+        if max_workers <= 1:
+            for s_plan in slice_plans:
+                self._execute_single_slice_up_to_merge_ready(plan, s_plan, reuse_workspace=reuse_workspace)
+            return
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {
+                pool.submit(
+                    self._execute_single_slice_up_to_merge_ready, plan, s_plan, reuse_workspace=reuse_workspace
+                ): s_plan["slice_id"]
+                for s_plan in slice_plans
+            }
+            for fut in as_completed(futures):
+                fut.result()
+
     def _execute_single_slice_up_to_merge_ready(
         self,
         plan: Mapping[str, Any],
         slice_plan: Mapping[str, Any],
+        *,
+        reuse_workspace: bool = False,
     ) -> dict[str, Any]:
         run_id = str(plan["run_id"])
         sid = str(slice_plan["slice_id"])
@@ -783,19 +1029,21 @@ class OrchestratorEngine:
         contract_pins = plan.get("contract_pins") or {}
         t_start = time.monotonic()
 
-        # 1. Isolate worktree / shared_dir_whitelist + port
+        # 1. Isolate worktree / shared_dir_whitelist + port (resume continues in the slice's own workspace)
         try:
-            iso_spec = self.isolator.create_slice(
-                run_id=run_id,
-                slice_id=sid,
-                repo_root=repo_root,
-                mode=slice_plan["mode"],
-                base_ref=plan["base_branch"] or None,
-                branch=slice_plan["branch"] or None,
-                writable_paths=slice_plan["writable_paths"],
-                readonly_contracts=slice_plan["readonly_contracts"],
-                shared_readonly_links=slice_plan["shared_readonly_links"],
-            )
+            iso_spec = self._reuse_slice_workspace(run_id, sid) if reuse_workspace else None
+            if iso_spec is None:
+                iso_spec = self.isolator.create_slice(
+                    run_id=run_id,
+                    slice_id=sid,
+                    repo_root=repo_root,
+                    mode=slice_plan["mode"],
+                    base_ref=plan["base_branch"] or None,
+                    branch=slice_plan["branch"] or None,
+                    writable_paths=slice_plan["writable_paths"],
+                    readonly_contracts=slice_plan["readonly_contracts"],
+                    shared_readonly_links=slice_plan["shared_readonly_links"],
+                )
         except Exception as exc:
             self._update_slice_state(
                 run_id,
@@ -837,7 +1085,7 @@ class OrchestratorEngine:
 
         self._update_slice_state(run_id, sid, resource_tickets=tickets)
 
-        # 3. Stage `implement`: drive slice with max_turns & max_duration_seconds circuit breakers
+        # 3. Stage `implement` + 4. `verify`: a failed gate goes back to the same agent while turns remain
         max_turns = int(slice_plan["max_turns"])
         max_duration = float(slice_plan["max_duration_seconds"])
         driver_input = {
@@ -857,8 +1105,10 @@ class OrchestratorEngine:
         with self._lock:
             self._active_drivers[drv_key] = drv
 
+        wt_path = Path(iso_spec.worktree_path)
         handle: drivers.SliceHandle | None = None
         turns_used = 0
+        verdict: dict[str, Any] = {}
         try:
             # Check if interrupted before spawn
             cur_doc = self.store.load(run_id)
@@ -866,20 +1116,8 @@ class OrchestratorEngine:
                 self._release_slice_resources(tickets)
                 return cur_doc["slices"][sid]
 
-            if turns_used >= max_turns:
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="failed",
-                    status="failed",
-                    failure_code="CIRCUIT_BREAKER_MAX_TURNS",
-                    blocker_zh=f"轮次熔断：已达最大轮数上限 ({max_turns})",
-                )
-                return self.store.load(run_id)["slices"][sid]
-
             handle = drv.spawn_slice(driver_input, initial_prompt=slice_plan.get("initial_prompt"))
-            turns_used += 1
+            turns_used = 1
             self._update_slice_state(
                 run_id,
                 sid,
@@ -890,89 +1128,23 @@ class OrchestratorEngine:
                 handle=handle.to_dict(),
             )
 
-            elapsed = time.monotonic() - t_start
-            remaining = max_duration - elapsed
-            if remaining <= 0:
-                drv.interrupt_slice(handle, escalate_sigterm=True, grace_sec=0.5)
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="failed",
-                    status="failed",
-                    failure_code="CIRCUIT_BREAKER_MAX_DURATION",
-                    blocker_zh=f"时长熔断：运行超过 {max_duration:g}s 上限已强制中断",
-                )
-                return self.store.load(run_id)["slices"][sid]
-
-            turn_res = drv.wait_turn(handle, timeout_sec=remaining)
-            total_elapsed = time.monotonic() - t_start
-
-            if turn_res.status == "timeout" or total_elapsed >= max_duration:
-                drv.interrupt_slice(handle, escalate_sigterm=True, grace_sec=0.5)
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="failed",
-                    status="failed",
-                    failure_code="CIRCUIT_BREAKER_MAX_DURATION",
-                    blocker_zh=f"时长熔断：运行超 {max_duration:g}s 已强制中断",
-                    last_turn=turn_res.to_dict(),
-                )
-                return self.store.load(run_id)["slices"][sid]
-
-            if turn_res.status == "gateway_outage":
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="blocked",
-                    status="blocked",
-                    failure_code="GATEWAY_OUTAGE",
-                    blocker_zh=f"网关抖动告警 ({turn_res.gateway_error})，已暂停退避",
-                    last_turn=turn_res.to_dict(),
-                )
-                return self.store.load(run_id)["slices"][sid]
-
-            if turn_res.status == "blocked":
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="blocked",
-                    status="blocked",
-                    failure_code="AGENT_BLOCKED",
-                    blocker_zh="面板等待人工确认或交互输入",
-                    last_turn=turn_res.to_dict(),
-                )
-                return self.store.load(run_id)["slices"][sid]
-
-            if turn_res.status == "interrupted":
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="interrupted",
-                    status="interrupted",
-                    failure_code="SLICE_INTERRUPTED",
-                    blocker_zh="切片已被确定性信号中断",
-                    last_turn=turn_res.to_dict(),
-                )
-                return self.store.load(run_id)["slices"][sid]
-
-            if turn_res.status in {"safety_stop", "error"}:
-                self._release_slice_resources(tickets)
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="failed",
-                    status="failed",
-                    failure_code=f"IMPLEMENT_{turn_res.status.upper()}",
-                    blocker_zh=f"执行阶段异常停止：{turn_res.exit_reason}",
-                    last_turn=turn_res.to_dict(),
-                )
-                return self.store.load(run_id)["slices"][sid]
+            while True:
+                halted = self._await_turn(run_id, sid, drv, handle, tickets, t_start=t_start, max_duration=max_duration)
+                if halted is not None:
+                    return halted
+                verdict = self._verify_slice(run_id, sid, slice_plan, repo_root, wt_path, contract_pins, s_env)
+                if verdict["ok"]:
+                    break
+                if not verdict["retryable"] or turns_used >= max_turns:
+                    return self._fail_verify(run_id, sid, verdict, turns_used=turns_used, max_turns=max_turns)
+                try:
+                    drv.send_turn(handle, self._gate_repair_prompt(verdict, turns_used + 1, max_turns))
+                except drivers.DriverError as exc:
+                    return self._fail_verify(
+                        run_id, sid, verdict, turns_used=turns_used, max_turns=max_turns, followup_error=exc.code
+                    )
+                turns_used += 1
+                self._update_slice_state(run_id, sid, stage="implement", status="running", turns_used=turns_used)
 
         except Exception as exc:
             if handle is not None:
@@ -998,59 +1170,6 @@ class OrchestratorEngine:
                     pass
             self._release_slice_resources(tickets)
 
-        # 4. Stage `verify`: check readonly_contracts SHA256 + run deterministic gate_cmd
-        self._update_slice_state(run_id, sid, stage="verify", status="verifying")
-        wt_path = Path(iso_spec.worktree_path)
-        contract_violations = self._verify_contract_pins(repo_root, wt_path, contract_pins)
-        if contract_violations:
-            self._update_slice_state(
-                run_id,
-                sid,
-                stage="failed",
-                status="failed",
-                failure_code="CONTRACT_READONLY_VIOLATION",
-                contract_violations=contract_violations,
-                blocker_zh=f"只读契约完整性校验失败：{', '.join(contract_violations[:3])}",
-            )
-            return self.store.load(run_id)["slices"][sid]
-
-        gate_cmd = slice_plan.get("gate_cmd")
-        if gate_cmd:
-            try:
-                gproc = self._run_shell_or_argv(
-                    gate_cmd,
-                    cwd=wt_path,
-                    env=s_env,
-                    timeout_sec=float(slice_plan.get("gate_timeout_seconds") or DEFAULT_GATE_TIMEOUT_SECONDS),
-                )
-            except subprocess.TimeoutExpired:
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="failed",
-                    status="failed",
-                    failure_code="GATE_CMD_TIMEOUT",
-                    blocker_zh="验收门禁命令超时未返回",
-                )
-                return self.store.load(run_id)["slices"][sid]
-
-            gate_tail = "\n".join(
-                p.strip() for p in (gproc.stdout or "", gproc.stderr or "") if p and p.strip()
-            )[-1200:]
-            if gproc.returncode != 0:
-                self._update_slice_state(
-                    run_id,
-                    sid,
-                    stage="failed",
-                    status="failed",
-                    failure_code="GATE_CMD_FAILED",
-                    gate_returncode=gproc.returncode,
-                    gate_output_tail=gate_tail,
-                    blocker_zh=f"验收门禁未通过 (退出码 {gproc.returncode})",
-                )
-                return self.store.load(run_id)["slices"][sid]
-            self._update_slice_state(run_id, sid, gate_returncode=0, gate_output_tail=gate_tail)
-
         if slice_plan["mode"] == "git_worktree" and slice_plan.get("auto_commit_slice", True):
             try:
                 head_sha = self._auto_commit_slice_if_needed(
@@ -1072,6 +1191,12 @@ class OrchestratorEngine:
                 )
                 return self.store.load(run_id)["slices"][sid]
             self._update_slice_state(run_id, sid, verified_head_sha=head_sha)
+
+        # The merge queue may skip its own gate run only if the commit holds exactly the gated tree.
+        if slice_plan["mode"] == "git_worktree" and verdict.get("tree_sha"):
+            head_tree = self._git_tree_sha(wt_path, "HEAD^{tree}")
+            if head_tree and head_tree == verdict["tree_sha"]:
+                self._update_slice_state(run_id, sid, verified_tree_sha=head_tree)
 
         # 5. Stage `blind_review` (optional, strictly original goal + git diff only)
         if plan.get("blind_review"):
@@ -1177,6 +1302,8 @@ class OrchestratorEngine:
             },
         }
         self.store.save(run_id, initial_state)
+        # `mac-orch resume` re-reads the normalized plan; 0600 like STATE.json (slice env may hold secrets).
+        _atomic_write_json(self.store.run_dir(run_id) / "PLAN.json", plan)
 
         # Run-level disk admission: every git slice checkout plus the merge `_integration` checkout.
         git_slice_count = sum(1 for s in plan["slices"] if s["mode"] == "git_worktree")
@@ -1200,19 +1327,85 @@ class OrchestratorEngine:
         # Transition run into `implement`
         self.store.mutate(run_id, lambda d: d.update(stage="implement", status="running"))
 
-        max_workers = min(plan["max_parallel"], len(plan["slices"]))
-        if max_workers <= 1:
-            for s_plan in plan["slices"]:
-                self._execute_single_slice_up_to_merge_ready(plan, s_plan)
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = {
-                    pool.submit(self._execute_single_slice_up_to_merge_ready, plan, s_plan): s_plan["slice_id"]
-                    for s_plan in plan["slices"]
-                }
-                for fut in as_completed(futures):
-                    fut.result()
+        self._run_slices(plan, plan["slices"])
+        return self._finish_after_implement(run_id, should_merge)
 
+    def resume_run(
+        self,
+        run_id: str,
+        *,
+        slice_id: str | None = None,
+        spec: Mapping[str, Any] | None = None,
+        auto_merge: bool | None = None,
+    ) -> dict[str, Any]:
+        """Human-triggered: re-run the unfinished slices of `run_id` in their own workspaces.
+
+        done / ready_to_merge slices are kept as they are. A slice still marked active, or whose last
+        Herdr pane still runs its agent, is refused rather than run twice in one workspace.
+        """
+        state = self.store.load(run_id)
+        plan = self.validate_and_plan(spec) if spec is not None else self._load_saved_plan(run_id)
+        if plan.get("run_id") != run_id:
+            raise EngineError("RESUME_SPEC_MISMATCH", f"Spec run_id {plan.get('run_id')!r} does not match {run_id!r}.")
+        slices_map: dict[str, dict[str, Any]] = state.get("slices") or {}
+        plans = {str(s["slice_id"]): s for s in plan["slices"]}
+        if slice_id is not None and slice_id not in plans:
+            raise EngineError("SLICE_NOT_FOUND", f"Slice '{slice_id}' not found in run '{run_id}'.")
+
+        targets: list[str] = []
+        for sid in [slice_id] if slice_id is not None else list(plans):
+            sdoc = slices_map.get(sid) or {}
+            status = str(sdoc.get("status") or "pending")
+            if status in {"done", "ready_to_merge"}:
+                if slice_id is not None:
+                    raise EngineError("SLICE_NOT_RESUMABLE", f"Slice '{sid}' is already {status}.")
+                continue
+            if status in ACTIVE_SLICE_STATUSES:
+                raise EngineError(
+                    "SLICE_STILL_ACTIVE",
+                    f"Slice '{sid}' is {status}; run mac-orch interrupt --run {run_id} --slice {sid} first.",
+                )
+            busy = self._previous_agent_still_running(sdoc)
+            if busy:
+                raise EngineError("SLICE_AGENT_STILL_RUNNING", busy)
+            targets.append(sid)
+
+        should_merge = plan["auto_merge"] if auto_merge is None else bool(auto_merge)
+        if not targets:
+            if all(s.get("stage") == "done" for s in slices_map.values()):
+                return state
+            return self._finish_after_implement(run_id, should_merge)
+
+        def _reset(doc: dict[str, Any]) -> None:
+            for sid in targets:
+                s_plan = plans[sid]
+                sdoc = doc.setdefault("slices", {}).setdefault(sid, {"slice_id": sid})
+                for key in ("mode", "driver", "agent_kind", "herdr_session", "branch", "writable_paths", "resources", "gate_cmd"):
+                    sdoc.setdefault(key, s_plan[key])
+                attempt = {
+                    k: sdoc[k]
+                    for k in ("stage", "status", "failure_code", "blocker_zh", "turns_used", "pane_id", "updated_at")
+                    if sdoc.get(k) not in (None, "")
+                }
+                sdoc.setdefault("previous_attempts", []).append(attempt)
+                sdoc.pop("verified_tree_sha", None)
+                sdoc.update(stage="contract", status="pending", failure_code="", blocker_zh="", updated_at=_utc_now())
+            doc.update(stage="implement", status="running", blocker_zh="", resumed_at=_utc_now())
+
+        self.store.mutate(run_id, _reset)
+        resumed_plans = []
+        for sid in targets:
+            s_plan = dict(plans[sid])
+            if s_plan.get("initial_prompt"):
+                s_plan["initial_prompt"] = (
+                    "（mac-orch resume：本工作区保留了上次中断前的改动，请先看现状再在其基础上完成。）\n"
+                    + str(s_plan["initial_prompt"])
+                )
+            resumed_plans.append(s_plan)
+        self._run_slices(plan, resumed_plans, reuse_workspace=True)
+        return self._finish_after_implement(run_id, should_merge)
+
+    def _finish_after_implement(self, run_id: str, should_merge: bool) -> dict[str, Any]:
         post_impl = self.store.load(run_id)
         slice_docs = list(post_impl.get("slices", {}).values())
         for s in slice_docs:
@@ -1303,6 +1496,8 @@ class OrchestratorEngine:
                         "gate_cmd": s.get("gate_cmd") or "true",
                         "worktree_path": s["worktree_path"],
                         "cleanup_worktree": True,
+                        "verified_tree": s.get("verified_tree_sha") or None,
+                        "verified_gate_cmd": s.get("gate_cmd") or None,
                     },
                 )
                 mq.enqueue(**enq_kwargs)

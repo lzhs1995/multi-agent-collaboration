@@ -1,1 +1,1 @@
-"""Deterministic multi-agent orchestrator plane (mac-orch v0.6.0)."""
+"""Deterministic multi-agent orchestrator plane (mac-orch v0.6.1)."""

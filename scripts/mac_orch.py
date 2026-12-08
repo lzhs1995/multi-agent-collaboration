@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mac-orch (v0.6.0) — Human-first CLI & single-screen control plane for multi-agent-collaboration.
+"""mac-orch (v0.6.1) — Human-first CLI & single-screen control plane for multi-agent-collaboration.
 
 Subcommands:
   status         Single-screen Unicode wireframe dashboard (disk, gateways, locks, runs)
@@ -850,6 +850,31 @@ def cmd_up(args: argparse.Namespace) -> int:
     return 0 if status in {"DRY_RUN_OK", "done", "ready_to_merge"} else 1
 
 
+def cmd_resume(args: argparse.Namespace) -> int:
+    raw_spec = None
+    if args.spec:
+        spec_path = Path(args.spec).expanduser().resolve()
+        if not spec_path.is_file():
+            print(json.dumps({"status": "ERROR", "reason": f"Spec file not found: {spec_path}"}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        raw_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    eng = engine.OrchestratorEngine(state_dir=args.state_dir, broker_root=args.broker_root)
+    result = eng.resume_run(
+        args.run,
+        slice_id=args.slice,
+        spec=raw_spec,
+        auto_merge=False if args.no_merge else None,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"运行 {result.get('run_id')} 续做后状态：{result.get('status')} (stage={result.get('stage')})")
+        if result.get("blocker_zh"):
+            print(f"阻塞/失败详情：{result['blocker_zh']}")
+        print(f"状态文件：{eng.store.state_path(args.run)}")
+    return 0 if str(result.get("status") or "") in {"done", "ready_to_merge"} else 1
+
+
 def cmd_interrupt(args: argparse.Namespace) -> int:
     eng = engine.OrchestratorEngine(state_dir=args.state_dir, broker_root=args.broker_root)
     res = eng.interrupt_run(args.run, slice_id=args.slice)
@@ -910,7 +935,7 @@ def cmd_rollback_info(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mac-orch",
-        description="Deterministic multi-agent orchestrator & single-screen human control plane (v0.6.0).",
+        description="Deterministic multi-agent orchestrator & single-screen human control plane (v0.6.1).",
     )
     p.add_argument("--state-dir", default=None, help="Override MAC_ORCH_STATE_DIR")
     p.add_argument("--broker-root", default=None, help="Override MULTI_AGENT_RESOURCE_ROOT")
@@ -1018,6 +1043,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_int.add_argument("--run", required=True, help="Target run_id")
     p_int.add_argument("--slice", default=None, help="Optional slice_id (default: interrupt entire run)")
     p_int.set_defaults(func=cmd_interrupt)
+
+    p_res = sub.add_parser(
+        "resume",
+        help="Re-run unfinished slices of a run in their own worktrees (manual; done/ready_to_merge slices are kept)",
+    )
+    p_res.add_argument("--run", required=True, help="Target run_id")
+    p_res.add_argument("--slice", default=None, help="Optional slice_id (default: every unfinished slice)")
+    p_res.add_argument("--spec", default=None, help="Original run.json (only for runs started before v0.6.1)")
+    p_res.add_argument("--no-merge", action="store_true", help="Stop at ready_to_merge before serial MergeQueue")
+    p_res.add_argument("--json", action="store_true", help="Emit JSON run state")
+    p_res.set_defaults(func=cmd_resume)
 
     p_merge = sub.add_parser("merge", help="Run serial MergeQueue for a verified run")
     p_merge.add_argument("--run", required=True, help="Target run_id")
