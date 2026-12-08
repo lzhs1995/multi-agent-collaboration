@@ -58,7 +58,7 @@
 <p align="center"><a href="assets/architecture.svg"><img src="assets/architecture.png" width="100%" alt="圖 2：訊息與證據腳本 1 collaboration_profile.py、2 herdr_roster.py、3 chapter_delta_validator.py、4 cmux_bridge.py 及其輸入、日誌與收件模組；選用的 mac-orch 0.6.1：5 mac_orch.py、6 引擎與驅動、7 寫入邊界 hook、8 worktree 與合併佇列、9 resource_broker.py；倉庫外有 Herdr、cmux、agent 轉錄、切片用的 Herdr 面板、Git 倉庫與共用應用"></a></p>
 <p align="center">圖 2. 訊息腳本、選用的 mac-orch 與倉庫外的部分（main 992b448，圖內文字為英文）</p>
 
-實線表示執行程式或送出輸入，虛線表示讀取；編號與方框對應。
+實線表示執行程式或送出輸入，虛線表示讀取；編號與方框對應。檔名均相對於 [`scripts/`](scripts/)。
 
 - **訊息與證據（1–4）。** `collaboration_profile.py route` 讀取任務登記、接收端與呼叫端，判斷該用 Herdr 或 cmux，本身不送出（1）。在 Herdr 中，`herdr_roster.py` 為工作區、分頁與面板命名，並在 agent 以 `herdr agent prompt` 送出前讀取目標面板，確認輸入框為空（2）。`chapter_delta_validator.py` 離線檢查交接的差量欄位與驗收狀態（3）。cmux 方面，`cmux_bridge.py` 以 UUID 綁定工作區與 surface，`cmux_direct_input.py` 只貼上一次、按一次 Enter，`cmux_message_journal.py` 拒絕重送或改過的正文，`delivery_receipts.py` 唯讀讀取 agent 轉錄裡的原生使用者紀錄（4）。
 - **mac-orch 0.6.1，選用（5–9）。** `mac_orch.py up` 執行 `run.json` 計畫中的各個切片（5）。引擎為每個切片送出一個 Herdr 回合或執行本機命令；`max_turns` 預設為 1（6）。PreToolUse hook 擋下切片範圍外的寫入（7）。每個切片有自己的 git worktree 與連接埠，合併佇列逐一 rebase、執行檢查並快轉合併（8）。`resource_broker.py` 在 `queue.sqlite3` 管理 Word/Zotero、Stata、RStudio 與連接埠的租約（9）。
