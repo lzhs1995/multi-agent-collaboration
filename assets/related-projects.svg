@@ -23,8 +23,9 @@
 <text x="966" y="154" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 0</text>
 <text x="966" y="178" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the Word and Zotero layer in</text>
 <text x="966" y="197" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">"Choose the right layer"; no shared code</text>
-<text x="50" y="266" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">Also by the same author, without shared code:</text>
-<text x="50" y="286" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">cross-device-remote, agent-ops-skills-public, runtime-recovery-kit, ccc.</text>
+<text x="50" y="262" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">lzhs1995/ccc bundles a copy of version 0.4.58 (see its NOTICE).</text>
+<text x="50" y="281" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">No shared code: cross-device-remote, agent-ops-skills-public,</text>
+<text x="50" y="300" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">runtime-recovery-kit.</text>
 <rect x="200" y="400" width="440" height="150" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
 <text x="216" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">herdrdev/herdr</text>
 <text x="216" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">Apache-2.0 · ★ 54,823 · last commit 2026-12-05</text>

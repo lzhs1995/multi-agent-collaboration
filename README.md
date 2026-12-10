@@ -128,7 +128,7 @@ Tests use isolated files and mocked terminals. They do not send live prompts. Te
 
 This repository is not a GitHub fork and copies no code from the projects below. The two transports call Herdr and cmux, which you install separately. Codex and Claude Code are separate products; the package works with sessions you already run.
 
-<p align="center"><a href="assets/related-projects.svg"><img src="assets/related-projects.png" width="100%" alt="Figure 3: thesis-refiner uses this package's resource broker; officecli-word-revision is the Word and Zotero layer; herdrdev/herdr and manaflow-ai/cmux are runtime dependencies of the Herdr and cmux transports"></a></p>
+<p align="center"><a href="assets/related-projects.svg"><img src="assets/related-projects.png" width="100%" alt="Figure 3: thesis-refiner uses this package's resource broker; officecli-word-revision is the Word and Zotero layer; ccc bundles a copy of version 0.4.58; herdrdev/herdr and manaflow-ai/cmux are runtime dependencies of the Herdr and cmux transports"></a></p>
 <p align="center">Figure 3. Herdr, cmux and the author's other projects (checked 2026-12-09)</p>
 
 | Project | Relationship | License | ★ / last commit (UTC) | Used here | Differences |
@@ -138,12 +138,11 @@ This repository is not a GitHub fork and copies no code from the projects below.
 
 Stars, licenses and last commits were read from the GitHub API on 2026-12-09 at 03:17 Taipei time; the last commit is the newest one on the default branch. The cmux license comes from its [LICENSE](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/LICENSE) file. See [NOTICE](NOTICE).
 
-By the same author: [Thesis Refiner](https://github.com/lzhs1995/thesis-refiner) pins this package's `scripts/resource_broker.py` for shared NotebookLM account leases, and [Office Word Revision](https://github.com/lzhs1995/officecli-word-revision) is the Word and Zotero layer in [Choose the right layer](#choose-the-right-layer). The projects below are also by the same author and share no code with this one:
+By the same author: [Thesis Refiner](https://github.com/lzhs1995/thesis-refiner) pins this package's `scripts/resource_broker.py` for shared NotebookLM account leases, and [Office Word Revision](https://github.com/lzhs1995/officecli-word-revision) is the Word and Zotero layer in [Choose the right layer](#choose-the-right-layer). [ccc](https://github.com/lzhs1995/ccc), which continues stalled Codex or Claude Code sessions in the same terminal, bundles a copy of this package at version 0.4.58 (commit `366ac76`) in `integrations/herdr/runtime/mac/source/`; its [NOTICE](https://github.com/lzhs1995/ccc/blob/main/NOTICE) lists the files it changed. The projects below are also by the same author and share no code with this one:
 
 - [cross-device-remote](https://github.com/lzhs1995/cross-device-remote): runs authorized work on a Windows PC from a Mac agent and brings back verified results.
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public): verified Baidu Netdisk transfers and bounded local disk maintenance.
 - [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit): synthetic recovery checks and bounded diagnostics for agent runtimes.
-- [ccc](https://github.com/lzhs1995/ccc): continues stalled Codex or Claude Code sessions in the same terminal.
 
 ## Public data and license
 

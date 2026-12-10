@@ -136,7 +136,7 @@ python3 scripts/test_all.py
 
 本倉庫不是 GitHub fork，也沒有複製下列專案的程式碼。兩種傳輸會呼叫需另行安裝的 Herdr 與 cmux。Codex 與 Claude Code 是獨立產品，本套件配合你已在執行的工作階段。
 
-<p align="center"><a href="assets/related-projects.svg"><img src="assets/related-projects.png" width="100%" alt="圖 3：thesis-refiner 使用本套件的資源仲裁程式；officecli-word-revision 是 Word 與 Zotero 層；herdrdev/herdr 與 manaflow-ai/cmux 是 Herdr 與 cmux 傳輸的執行期依賴"></a></p>
+<p align="center"><a href="assets/related-projects.svg"><img src="assets/related-projects.png" width="100%" alt="圖 3：thesis-refiner 使用本套件的資源仲裁程式；officecli-word-revision 是 Word 與 Zotero 層；ccc 內含本套件 0.4.58 版副本；herdrdev/herdr 與 manaflow-ai/cmux 是 Herdr 與 cmux 傳輸的執行期依賴"></a></p>
 <p align="center">圖 3. Herdr、cmux 與同作者的其他專案（核查於 2026-12-09，圖內文字為英文）</p>
 
 | 專案 | 關係 | 授權 | ★ / 最近提交（UTC） | 本倉用到什麼 | 不同之處 |
@@ -146,12 +146,11 @@ python3 scripts/test_all.py
 
 星標、授權與最近提交於臺北時間 2026-12-09 03:17 由 GitHub API 讀取；最近提交指預設分支上最新的提交。cmux 的授權取自其 [LICENSE](https://github.com/manaflow-ai/cmux/blob/147d4c258e8e84248561bdd814b271d5bdfc8ef1/LICENSE) 檔案。另見 [NOTICE](NOTICE)。
 
-同作者的專案：[論文精煉助手](https://github.com/lzhs1995/thesis-refiner) 釘選本套件的 `scripts/resource_broker.py` 管理共用 NotebookLM 帳號租約；[Word 論文修訂工具](https://github.com/lzhs1995/officecli-word-revision) 是[三個專案如何配合](#三個專案如何配合)中的 Word 與 Zotero 層。下列專案也出自同一作者，與本倉庫沒有共用程式碼：
+同作者的專案：[論文精煉助手](https://github.com/lzhs1995/thesis-refiner) 釘選本套件的 `scripts/resource_broker.py` 管理共用 NotebookLM 帳號租約；[Word 論文修訂工具](https://github.com/lzhs1995/officecli-word-revision) 是[三個專案如何配合](#三個專案如何配合)中的 Word 與 Zotero 層。[ccc](https://github.com/lzhs1995/ccc) 在同一個終端機裡接續停下的 Codex 或 Claude Code 工作階段，其 `integrations/herdr/runtime/mac/source/` 內含本套件 0.4.58 版（提交 `366ac76`）的副本；改過哪些檔案見其 [NOTICE](https://github.com/lzhs1995/ccc/blob/main/NOTICE)。下列專案也出自同一作者，與本倉庫沒有共用程式碼：
 
 - [cross-device-remote](https://github.com/lzhs1995/cross-device-remote)：讓 Mac 上的 agent 在 Windows 電腦執行已授權工作並取回經校驗的結果。
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
 - [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit)：Agent 執行環境的合成恢復檢查與有界診斷。
-- [ccc](https://github.com/lzhs1995/ccc)：在同一個終端機裡接續停下的 Codex 或 Claude Code 工作階段。
 
 ## 公開資料與授權
 
