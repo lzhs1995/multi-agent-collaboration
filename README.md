@@ -13,7 +13,7 @@
 
 English · [繁體中文](README.zh-TW.md)
 
-[Watch the demo](#demo) · [Features](#features) · [Architecture](#architecture) · [Versions](#published-versions-and-transports) · [Start](#start-with-an-inspection) · [Verify](#verify-and-maintain) · [Related projects](#related-projects)
+[Watch the demo](#demo) · [Features](#features) · [Architecture](#architecture) · [Versions](#published-versions-and-transports) · [Start](#start-with-an-inspection) · [Verify](#verify-and-maintain) · [Related projects](#related-projects) · [Changelog](#changelog) · [Citation](#citation) · [Star History](#star-history)
 
 </div>
 
@@ -143,6 +143,48 @@ By the same author: [Thesis Refiner](https://github.com/lzhs1995/thesis-refiner)
 - [cross-device-remote](https://github.com/lzhs1995/cross-device-remote): runs authorized work on a Windows PC from a Mac agent and brings back verified results.
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public): verified Baidu Netdisk transfers and bounded local disk maintenance.
 - [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit): synthetic recovery checks and bounded diagnostics for agent runtimes.
+
+## Changelog
+
+| Version | Changes | Release Date |
+| --- | --- | --- |
+| main (`mac-orch` 0.6.1 / `VERSION` 0.6.0) | Herdr slices require verified turn start before completion; `max_turns` follow-up routing; gateway-outage fail-closed stops with `mac-orch resume`; cross-session `herdr-ref` picker. | Unreleased |
+| [0.5.0](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0) | Spatial Herdr pane names, compact cmux tab status, read-only compose check, chapter delta validator and continuity guidance; transport driver stays at 0.4.79. | 2026-11-27 |
+| [0.4.79](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79) | Protected terminal preflight recognizes measured Claude 2.1.303 ultracode empty input frames. | 2026-10-29 |
+| [0.4.78](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.78) | Opt-in read-only observer verifying sequential Claude model-context consumption across consecutive requests. | 2026-10-29 |
+| [0.4.77](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.77) | Optional dual-view semantic contract for newly approved owned Word revision jobs. | 2026-10-28 |
+| [0.4.76](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.76) | Read-only Claude model-context observer, original-actor closeout for failed Word revision jobs and canonical mailbox creation. | 2026-10-27 |
+| [0.4.75](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.75) | `consume-resumed` lets a resumed original Claude session preview and consume one exact ANSWERED file reply. | 2026-10-27 |
+| [0.4.74](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.74) | Indexed Word AX window inventory with stability checks and exact-SHA restricted pre-input closeout. | 2026-10-26 |
+| [0.4.73](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.73) | Exact PRE timeout recovery and unresolved display references for unsaved Word documents. | 2026-10-26 |
+
+Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzhs1995/multi-agent-collaboration/releases).
+
+## Citation
+
+If multi-agent-collaboration contributes to published work, please cite it:
+
+```text
+Lu, R. (2026). multi-agent-collaboration (Version 0.5.0) [Computer software]. https://github.com/lzhs1995/multi-agent-collaboration
+```
+
+```bibtex
+@software{Lu_multi-agent-collaboration_2026,
+author = {Lu, Ruipeng},
+license = {MIT},
+month = nov,
+title = {{multi-agent-collaboration}},
+url = {https://github.com/lzhs1995/multi-agent-collaboration},
+version = {0.5.0},
+year = {2026}
+}
+```
+
+GitHub's "Cite this repository" button in the sidebar produces the same APA and BibTeX entries from [CITATION.cff](CITATION.cff).
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=lzhs1995/multi-agent-collaboration&type=Date)](https://star-history.com/#lzhs1995/multi-agent-collaboration&Date)
 
 ## Public data and license
 
