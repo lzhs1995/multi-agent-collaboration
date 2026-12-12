@@ -13,7 +13,7 @@
 
 [English](README.md) · 繁體中文
 
-[觀看示範](#demo) · [功能](#features) · [架構](#architecture) · [版本](#版本與協作環境) · [先檢查](#先檢查再安裝) · [驗證](#驗證與維護) · [相關專案](#related-projects)
+[觀看示範](#demo) · [功能](#features) · [架構](#architecture) · [版本](#版本與協作環境) · [先檢查](#先檢查再安裝) · [驗證](#驗證與維護) · [相關專案](#related-projects) · [更新紀錄](#更新紀錄) · [引用](#引用) · [Star 歷史](#star-歷史)
 
 </div>
 
@@ -151,6 +151,48 @@ python3 scripts/test_all.py
 - [cross-device-remote](https://github.com/lzhs1995/cross-device-remote)：讓 Mac 上的 agent 在 Windows 電腦執行已授權工作並取回經校驗的結果。
 - [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public)：百度網盤傳輸驗證與有界的本機磁碟維護。
 - [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit)：Agent 執行環境的合成恢復檢查與有界診斷。
+
+## 更新紀錄
+
+| 版本 | 改動 | 發布日期 |
+| --- | --- | --- |
+| main（`mac-orch` 0.6.1／`VERSION` 0.6.0） | Herdr 切片須確認已開始回合才算完成；支援 `max_turns` 續輪；閘道中斷時 fail-closed 並提供 `mac-orch resume`；`herdr-ref` 涵蓋全部執行中 Herdr 工作階段。 | 未發布 |
+| [0.5.0](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0) | Herdr 空間面板命名、精簡 cmux 分頁狀態、唯讀草稿檢查、章節差異校驗與連續性指南；傳輸驅動維持 0.4.79。 | 2026-11-27 |
+| [0.4.79](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79) | 受保護終端前置檢查可辨識實測的 Claude 2.1.303 ultracode 空輸入框。 | 2026-10-29 |
+| [0.4.78](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.78) | 新增選用唯讀觀察器，驗證連續請求中 Claude 模型上下文的依序消費。 | 2026-10-29 |
+| [0.4.77](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.77) | 新增 Word 修訂作業的雙視圖語意契約（選用）。 | 2026-10-28 |
+| [0.4.76](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.76) | 新增 Claude 模型上下文唯讀觀察器、Word 失敗作業原執行者收尾與標準信箱建立。 | 2026-10-27 |
+| [0.4.75](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.75) | `consume-resumed` 允許重啟後的原 Claude 工作階段預覽並消費單一已回覆檔案。 | 2026-10-27 |
+| [0.4.74](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.74) | Word AX 索引視窗盤點與穩定性檢查，以及輸入前失敗的精確 SHA 受限收尾。 | 2026-10-26 |
+| [0.4.73](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.73) | 精確 PRE 逾時復原與未儲存 Word 文件的顯示參照保留。 | 2026-10-26 |
+
+完整紀錄見 [CHANGELOG.md](CHANGELOG.md)（英文）與 [Releases](https://github.com/lzhs1995/multi-agent-collaboration/releases)。
+
+## 引用
+
+如果 multi-agent-collaboration 對已發表的研究有幫助，請引用：
+
+```text
+Lu, R. (2026). multi-agent-collaboration (Version 0.5.0) [Computer software]. https://github.com/lzhs1995/multi-agent-collaboration
+```
+
+```bibtex
+@software{Lu_multi-agent-collaboration_2026,
+author = {Lu, Ruipeng},
+license = {MIT},
+month = nov,
+title = {{multi-agent-collaboration}},
+url = {https://github.com/lzhs1995/multi-agent-collaboration},
+version = {0.5.0},
+year = {2026}
+}
+```
+
+GitHub 儲存庫側欄的「Cite this repository」按鈕會根據 [CITATION.cff](CITATION.cff) 給出相同的 APA 與 BibTeX 條目。
+
+## Star 歷史
+
+[![Star History Chart](https://api.star-history.com/svg?repos=lzhs1995/multi-agent-collaboration&type=Date)](https://star-history.com/#lzhs1995/multi-agent-collaboration&Date)
 
 ## 公開資料與授權
 
