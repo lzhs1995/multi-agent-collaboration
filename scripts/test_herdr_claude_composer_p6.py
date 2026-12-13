@@ -1,6 +1,6 @@
 import unittest
 
-from herdr_roster import inspect_pane_compose_draft
+from herdr_roster import compose_check_exit_code, inspect_pane_compose_draft
 
 
 class ClaudeP6ComposerTest(unittest.TestCase):
@@ -28,9 +28,10 @@ class ClaudeP6ComposerTest(unittest.TestCase):
         for kind in (False, True):
             screen = self.screen(kind)
             for capture in (screen, screen.replace("❯", "\x1b[1m❯\x1b[0m ")):
-                self.assertEqual("empty", inspect_pane_compose_draft(capture)["compose_state"])
+                expected = "empty" if kind else "unknown"
+                self.assertEqual(expected, inspect_pane_compose_draft(capture)["compose_state"])
 
-    def test_plain_frame_needs_running_tool_status(self):
+    def test_plain_frame_needs_active_cursor(self):
         screen = self.screen(False).replace("◐ Bash: .../co... | ", "")
         self.assertEqual("unknown", inspect_pane_compose_draft(screen)["compose_state"])
 
@@ -57,7 +58,7 @@ class ClaudeP6ComposerTest(unittest.TestCase):
 
     def test_multiline_footer_frames_require_unobstructed_empty_input(self):
         for kind in (False, True):
-            screen = self.screen(kind)
+            screen = self.screen(kind).replace("◐ Bash: .../co... | ", "")
             for mutated, expected in (
                 (screen.replace("❯", "❯ ?"), "draft"),
                 (screen.replace("❯", "❯\nsecond line"), "draft"),
@@ -112,8 +113,39 @@ class ClaudeP6ComposerTest(unittest.TestCase):
             "  ✓ agent: Check results (<1s)",
             "  ⏵⏵ bypass permissions on · 1 shell · ← 1 agent",
         ))
-        self.assertEqual("empty", inspect_pane_compose_draft(screen)["compose_state"])
-        self.assertEqual("draft", inspect_pane_compose_draft(screen.replace(cursor, "❯ draft"))["compose_state"])
+        self.assertEqual("unknown", inspect_pane_compose_draft(screen)["compose_state"])
+        finished = screen.replace("\n\n" + border, "\n\n✓ Completed\n\n" + border, 1)
+        self.assertEqual("empty", inspect_pane_compose_draft(finished)["compose_state"])
+        self.assertEqual("draft", inspect_pane_compose_draft(finished.replace(cursor, "❯ draft"))["compose_state"])
+
+    def test_split_claude_requires_the_whole_clipped_footer(self):
+        bar = "─" * 57
+        cursor = "❯\xa0\x1b[0m\x1b[7m \x1b[0m"
+        rows = [bar, cursor, bar, "  [Opus 5 (1M context)]",
+                "  tasks/example git:(ops/sample-branch-long-enough-to-c…",
+                "  上下文 ░░░░ 0%", "  2 CLAUDE.md | 2 规则 | 8 MCPs | 7 钩子",
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 …"]
+        screen = "\n".join(rows)
+        self.assertEqual(0, compose_check_exit_code(inspect_pane_compose_draft(screen)))
+        for body in ("❯ text", cursor + "\nsecond", "❯ first\nsecond"):
+            with self.subTest(body=body):
+                report = inspect_pane_compose_draft(screen.replace(cursor, body))
+                self.assertEqual(2, compose_check_exit_code(report))
+        invalid = ["\n".join(rows[:i] + rows[i+1:]) for i in range(len(rows))]
+        invalid.extend(screen.replace(cursor, body) for body in (
+            "❯", cursor + " ", cursor + "\n", "❯ text\n" + cursor, cursor + "\n  1. Yes",
+            cursor.replace("[7m", "[8m"), cursor + "\x1b[1A", cursor + "\u202e"))
+        invalid.extend((screen.replace(bar, bar[:-1], 1), screen.replace(bar, bar + "─"),
+                        screen.replace("░░░░", "░" * 10), screen.replace("0%", "101%"),
+                        screen.replace("c…", "c"), screen.replace("1 …", "1 agent"),
+                        screen.replace("Opus 5", "Other"), screen + "\n  1. Yes",
+                        screen.replace("  上下文", "  Allow command?\n  上下文")))
+        for candidate in invalid:
+            with self.subTest(candidate=candidate):
+                report = inspect_pane_compose_draft(candidate)
+                self.assertEqual(3, compose_check_exit_code(report))
+                self.assertFalse(report["input_sent"])
+                self.assertFalse(report["atomic_send_protection"])
 
     def test_agy_bounded_composer_empty_draft_and_history(self):
         border = "─" * 119
