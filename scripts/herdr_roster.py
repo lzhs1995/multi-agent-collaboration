@@ -65,6 +65,11 @@ ACTIVE_UI_RE = re.compile(
     r"Select a model\b|Choose an option\b|[0-9]+[.)] (?:Yes|No|Allow|Continue)\b)",
     re.IGNORECASE,
 )
+PRE_BORDER_HINT_RE = re.compile(
+    r"^\s*(?:new task\? /clear to save [0-9]+(?:\.[0-9]+)?k tokens|"
+    r"Jump to bottom \(click\) ↓)\s*$",
+    re.IGNORECASE,
+)
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
 CLAUDE_FOOTER_RE = re.compile(
     r"  \[Opus (?:[0-9]+\.[0-9]+|5 \(1M context\))\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\)"
@@ -184,12 +189,15 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     upper, lower = lines[first].rstrip(), lines[last].rstrip()
     if not COMPOSE_BORDER_RE.fullmatch(lower) or len(upper) != len(lower):
         return result("unknown", "COMPOSER_BOUNDS_MISSING")
-    # Ignore old errors separated from the composer by a completed reply.
-    # A live retry can be immediately above an otherwise perfect empty frame.
-    preceding = next((row for row in reversed(lines[:first]) if row.strip()), "")
-    if ACTIVE_UI_RE.match(preceding) or any(ACTIVE_UI_RE.match(row) for row in lines[first+1:]):
-        return result("unknown", "ACTIVE_STATUS_OR_DIALOG")
+    # Skip Claude's right-aligned hints so a live retry directly above them stays visible.
+    preceding = next(
+        (row for row in reversed(lines[:first])
+         if row.strip() and not PRE_BORDER_HINT_RE.fullmatch(row.strip())),
+        "",
+    )
     footer = lines[last + 1:]
+    if ACTIVE_UI_RE.match(preceding) or any(ACTIVE_UI_RE.match(row) for row in footer):
+        return result("unknown", "ACTIVE_STATUS_OR_DIALOG")
     footer_text = "\n".join(footer)
     prompts = [(i, PROMPT_LINE_RE.match(lines[i])) for i in range(first + 1, last)]
     prompts = [(i, match) for i, match in prompts if match is not None]

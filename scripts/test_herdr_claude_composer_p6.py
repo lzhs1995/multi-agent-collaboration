@@ -118,6 +118,30 @@ class ClaudeP6ComposerTest(unittest.TestCase):
         self.assertEqual("empty", inspect_pane_compose_draft(finished)["compose_state"])
         self.assertEqual("draft", inspect_pane_compose_draft(finished.replace(cursor, "❯ draft"))["compose_state"])
 
+    def test_pre_border_retry_survives_right_aligned_claude_hints(self):
+        cursor = "❯\xa0\x1b[0m\x1b[7m \x1b[0m"
+        retry = "✻ 504 cooldown probe incomplete · Retrying in 18s · attempt 9/10"
+        frame = self.screen(False).replace("◐ Bash: .../co... | ", "").replace("❯", cursor)
+        hints = ("new task? /clear to save 104.5k tokens", "Jump to bottom (click) ↓")
+        for hint in hints:
+            with self.subTest(hint=hint):
+                blocked = retry + "\n" + hint + "\n\n" + frame
+                report = inspect_pane_compose_draft(blocked)
+                self.assertEqual("unknown", report["compose_state"])
+                self.assertEqual(3, compose_check_exit_code(report))
+                self.assertFalse(report["input_sent"])
+
+                hint_only = hint + "\n\n" + frame
+                self.assertEqual("empty", inspect_pane_compose_draft(hint_only)["compose_state"])
+
+    def test_active_ui_terms_in_multiline_composer_are_draft_text(self):
+        screen = self.screen(True)
+        for continuation in ("API error from my notes", "1. Yes"):
+            with self.subTest(continuation=continuation):
+                report = inspect_pane_compose_draft(screen.replace("❯", "❯\n" + continuation))
+                self.assertEqual("draft", report["compose_state"])
+                self.assertEqual(2, compose_check_exit_code(report))
+
     def test_split_claude_requires_the_whole_clipped_footer(self):
         bar = "─" * 57
         cursor = "❯\xa0\x1b[0m\x1b[7m \x1b[0m"
@@ -133,7 +157,7 @@ class ClaudeP6ComposerTest(unittest.TestCase):
                 self.assertEqual(2, compose_check_exit_code(report))
         invalid = ["\n".join(rows[:i] + rows[i+1:]) for i in range(len(rows))]
         invalid.extend(screen.replace(cursor, body) for body in (
-            "❯", cursor + " ", cursor + "\n", "❯ text\n" + cursor, cursor + "\n  1. Yes",
+            "❯", cursor + " ", cursor + "\n", "❯ text\n" + cursor,
             cursor.replace("[7m", "[8m"), cursor + "\x1b[1A", cursor + "\u202e"))
         invalid.extend((screen.replace(bar, bar[:-1], 1), screen.replace(bar, bar + "─"),
                         screen.replace("░░░░", "░" * 10), screen.replace("0%", "101%"),
