@@ -1,6 +1,7 @@
 import json
 import subprocess
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
 import sys
@@ -10,6 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from herdr_roster import inspect_pane_compose_draft as inspect, check_pane_compose_draft as check, compose_check_exit_code
 
 class DraftGuardTests(unittest.TestCase):
+    def setUp(self):
+        for fixture in (patch.dict("os.environ", {"XDG_CONFIG_HOME": "/mock", "HERDR_SOCKET_PATH": ""}),
+                        patch("herdr_endpoint._socket_identity", return_value=(1, 2))):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+
     def test_bounded_empty(self):
         r=inspect("────\n❯ \n────\n  [Opus] | 12%")
         self.assertEqual(r["compose_state"],"empty")
@@ -77,10 +84,16 @@ class DraftGuardTests(unittest.TestCase):
         calls=[]
         def runner(argv,**kw):
             calls.append(argv)
+            if argv[3:] == ["status", "--json"]:
+                client = dict(session="named", protocol=22)
+                server = dict(client, running=True, status="running", compatible=True, endpoint_compatible=True,
+                              socket="/mock/herdr/sessions/named/herdr.sock")
+                return SimpleNamespace(returncode=0, stdout=json.dumps(dict(client=client, server=server)))
             return SimpleNamespace(returncode=0,stdout="────\n❯ \n────\n  [Opus] | 12%")
         r=check("herdr","named","w1:pC",runner)
         self.assertEqual(r["compose_state"],"empty")
-        self.assertEqual(calls,[["herdr","--session","named","pane","read","w1:pC","--source","visible","--raw"]])
+        self.assertEqual(calls, [["herdr", "--session", "named", "status", "--json"],
+                                 ["herdr", "--session", "named", "pane", "read", "w1:pC", "--source", "visible", "--raw"]])
         self.assertFalse(r["input_sent"])
 
 if __name__ == "__main__": unittest.main()

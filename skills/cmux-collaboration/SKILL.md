@@ -10,6 +10,15 @@ research project, each chapter has a cmux workspace containing its Herdr team;
 chapter supervisors report to one senior supervisor. Pure cmux teams remain
 supported and do not need Herdr installed.
 
+Route by server identity even across workspaces. Use the inner Herdr route
+for the same server and an exact `--session` for a different known Herdr
+server. `ROSTER_UNINITIALIZED` prevents blind new task dispatch while exact
+`herdr-roster liveness` remains read-only. See the [diagnostic and recovery
+procedure](../herdr-collaboration/SKILL.md#inspect-a-server-and-restore-missing-names).
+For a plain terminal without Herdr use `cmux-agent` or a shared handoff. For
+remote Windows Mplus work, retain the original remote receipts. Never use the
+outer cmux surface to type into a Herdr team.
+
 Read the [common contract](../../references/collaboration-contract-core.md),
 [modes & five scenarios](../../references/collaboration-modes.md), and
 [profile rules](../../references/collaboration-profiles.md). For multiple teams,

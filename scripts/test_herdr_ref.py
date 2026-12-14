@@ -33,11 +33,23 @@ AGENTS = [
 TABS = [{"tab_id": "w1:t1", "label": "T1-复盘"}, {"tab_id": "w1:t6", "label": "T2-双仓与规划"}]
 
 
+def fake_status(argv, env):
+    name = argv[2]
+    base = Path(env["XDG_CONFIG_HOME"]) / "herdr"
+    path = (base if name == "default" else base / "sessions" / name) / "herdr.sock"
+    client = {"session": None if name == "default" else name, "protocol": 22}
+    server = dict(client, status="running", running=True, compatible=True,
+                  endpoint_compatible=True, version="0.9.5", socket=str(path))
+    return subprocess.CompletedProcess(argv, 0, json.dumps(dict(client=client, server=server)), "")
+
+
 def fake_herdr(panes=PANES, agents=AGENTS, tabs=TABS, calls=None):
     def runner(argv, **kwargs):
         if calls is not None:
             calls.append(list(argv))
         sub = argv[argv.index("--session") + 2:] if "--session" in argv else argv[1:]
+        if sub == ["status", "--json"]:
+            return fake_status(argv, kwargs["env"])
         payload = {
             ("pane", "list"): {"panes": panes},
             ("agent", "list"): {"agents": agents},
@@ -52,7 +64,9 @@ def fake_herdr(panes=PANES, agents=AGENTS, tabs=TABS, calls=None):
 
 def run(argv, env=None, runner=None):
     out, err = io.StringIO(), io.StringIO()
-    with patch.dict("os.environ", env or {}, clear=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    with (patch.dict("os.environ", {"HOME": "/home/offline", **(env or {})}, clear=True),
+          patch("herdr_endpoint._socket_identity", return_value=(1, 2)),
+          contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
         rc = herdr_ref.main(argv, runner=runner or fake_herdr())
     return rc, out.getvalue(), err.getvalue()
 
@@ -143,7 +157,8 @@ class HerdrRefTests(unittest.TestCase):
         rc, out, _ = run(["resolve", "w1:pB"], {"HERDR_SOCKET_PATH": sock}, runner=fake_herdr(calls=calls))
         self.assertEqual(rc, 0)
         self.assertTrue(out.startswith("c4-multiagent\tw1:pB\t"))
-        self.assertEqual({tuple(c[3:5]) for c in calls}, {("pane", "list"), ("agent", "list"), ("tab", "list")})
+        self.assertEqual([tuple(c[3:5]) for c in calls],
+                         [("status", "--json"), ("pane", "list"), ("agent", "list"), ("tab", "list")])
         self.assertTrue(all(c[1:3] == ["--session", "c4-multiagent"] for c in calls))
 
     def test_herdr_failure_is_reported_not_guessed(self) -> None:
@@ -153,6 +168,26 @@ class HerdrRefTests(unittest.TestCase):
         rc, _, err = run(["--session", "s", "resolve", "@pB"], runner=broken)
         self.assertEqual(rc, 2)
         self.assertIn("HERDR_UNAVAILABLE", err)
+
+    def test_endpoint_rotation_stops_before_collecting_agent_names(self) -> None:
+        calls = []
+        with (patch.dict("os.environ", {"HOME": "/home/offline"}, clear=True),
+              patch("herdr_endpoint._socket_identity", side_effect=[(1, 2)] * 3 + [(1, 3)])):
+            with self.assertRaisesRegex(herdr_ref.RefError, "SERVER_CHANGED"):
+                herdr_ref.collect_panes("demo", runner=fake_herdr(calls=calls))
+        self.assertEqual([c[3:] for c in calls], [["status", "--json"], ["pane", "list"]])
+
+    def test_mismatch_prevents_reads_and_toast(self) -> None:
+        calls = []
+        def mismatch(argv, **kwargs):
+            calls.append(argv)
+            return fake_status([argv[0], "--session", "elsewhere"], kwargs["env"])
+
+        rc, _, err = run(["copy", "--session", "s", "--notify", "--no-clipboard", "--pane", "w1:pB"],
+                         runner=mismatch)
+        self.assertEqual(rc, 2)
+        self.assertIn("SESSION_MISMATCH", err)
+        self.assertEqual([c[3:] for c in calls], [["status", "--json"]])
 
     def test_clipboard_receives_the_printed_text(self) -> None:
         captured: list[str] = []
@@ -217,6 +252,8 @@ def _multi_session_runner():
             sess, args = args[1], args[2:]
         if args == ["session", "list"]:
             return subprocess.CompletedProcess(argv, 0, sessions_table, "")
+        if args == ["status", "--json"]:
+            return fake_status(argv, _kwargs["env"])
         if args == ["config", "check"]:
             return subprocess.CompletedProcess(argv, 0, "config: ok\n", "")
         if args == ["server", "reload-config"]:
@@ -247,7 +284,9 @@ class HerdrRefMultiSessionTests(unittest.TestCase):
 
     def test_unnamed_pane_grok_cli_and_cm_full_positions(self) -> None:
         runner, _ = _multi_session_runner()
-        def_rows = herdr_ref.collect_panes("default", runner=runner)
+        with (patch.dict("os.environ", {"HOME": "/home/offline"}, clear=True),
+              patch("herdr_endpoint._socket_identity", return_value=(1, 2))):
+            def_rows = herdr_ref.collect_panes("default", runner=runner)
         self.assertEqual(def_rows[1].cli, "grok")
         self.assertIn("cnm", def_rows[2].label)  # an unnamed pane still gets a non-empty label
         rc, out, _ = run(["--session", "stata", "resolve", "--tab", "w1:t1", "@CM", "--json"], {}, runner=runner)
@@ -302,6 +341,18 @@ class HerdrRefMultiSessionTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(reloaded, ["default", "c4-multiagent", "stata"])
         self.assertEqual(json.loads(out)["reloaded_count"], 3)
+
+    def test_reload_skips_an_unverified_session(self) -> None:
+        runner, reloaded = _multi_session_runner()
+        def mismatch(argv, **kwargs):
+            if argv[1:] == ["--session", "c4-multiagent", "status", "--json"]:
+                return fake_status([argv[0], "--session", "elsewhere"], kwargs["env"])
+            return runner(argv, **kwargs)
+
+        rc, out, _ = run(["reload-all", "--json"], {}, runner=mismatch)
+        self.assertEqual(rc, 2)
+        self.assertEqual(reloaded, ["default", "stata"])
+        self.assertEqual(json.loads(out)["reloaded_count"], 2)
 
 
 if __name__ == "__main__":

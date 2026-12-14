@@ -25,6 +25,14 @@ Start with the [shared contract](references/collaboration-contract-core.md),
   with [federation declaration validation](references/federated-declaration-validation.md).
   A consistent declaration does not establish live identity or delivery.
 
+Choose the transport by the live endpoint. Stay inside Herdr across workspaces
+on one server. For another known Herdr server use its exact `--session`. Pure
+cmux terminals and environments without Herdr use `cmux-agent` or shared files.
+Keep remote Windows Mplus jobs on the existing remote receipt path.
+`ROSTER_UNINITIALIZED` blocks blind new task dispatch. Read-only `doctor` and
+exact `liveness` checks remain available. Follow the [Herdr inspection and
+name recovery steps](skills/herdr-collaboration/SKILL.md#inspect-a-server-and-restore-missing-names).
+
 No environment variable enrolls a task or changes old hooks. Do not switch the
 global CURRENT merely to enable Herdr. Source changes, installation, client
 loading, native reception and business acceptance are separate evidence.

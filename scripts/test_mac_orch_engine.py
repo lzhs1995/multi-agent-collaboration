@@ -313,6 +313,8 @@ class HerdrAndControlDriversTests(unittest.TestCase):
         agy_cmd = drv.build_launch_command({"slice_id": "s-agy", "agent_kind": "agy"})
         self.assertIn("agy-home --dangerously-skip-permissions", agy_cmd)
 
+    @unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": "/mock", "HERDR_SOCKET_PATH": ""})
+    @unittest.mock.patch("herdr_endpoint._socket_identity", new=lambda path: (1, 2))
     def test_herdr_agy_escape_banner_dismissal_and_interrupt_slice(self) -> None:
         calls: list[list[str]] = []
         signals_sent: list[tuple[int, int]] = []
@@ -326,6 +328,11 @@ class HerdrAndControlDriversTests(unittest.TestCase):
         def fake_runner(argv, **kwargs):
             calls.append(list(argv))
             sub = argv[3:]  # [herdr, --session, S, ...]
+            if sub == ["status", "--json"]:
+                client = dict(session="test-orch-sess", protocol=22)
+                server = dict(client, running=True, status="running", compatible=True, endpoint_compatible=True,
+                              socket="/mock/herdr/sessions/test-orch-sess/herdr.sock")
+                return subprocess.CompletedProcess(argv, 0, json.dumps(dict(client=client, server=server)))
             if sub[:2] == ["agent", "rename"]:
                 agent_names[sub[2]] = sub[3]
             if sub[:2] == ["agent", "list"]:
