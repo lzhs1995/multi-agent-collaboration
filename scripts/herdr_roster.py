@@ -613,12 +613,19 @@ def _live_frame(text):
         body, footer = rows[:stop], []
     clean = []
     fenced = False
-    for row in body:
+    for index, row in enumerate(body):
         line = row.strip()
         if line.startswith(('~~~', chr(96) * 3)):
             fenced = not fenced
             continue
         if not fenced and line and not PRE_BORDER_HINT_RE.fullmatch(line):
+            # The indented directory belongs to the preceding trust question.
+            # Keep the question in the active tail and the path out of progress.
+            if index and re.match(r"^[ \t]+(?:~|\.{1,2})?/", row):
+                question = body[index - 1].lstrip(" \t✻✽✶✳●○⎿⚠")
+                gate = LIVE_GATES.match(question)
+                if gate and gate.lastgroup == "TRUST":
+                    continue
             # Join only a full-width line in a diagnostic, never a completed response.
             if (width and clean and len(clean[-1]) % width == 0
                     and not re.match(r"[✓✔●✻✽✶✳❯>]", line)

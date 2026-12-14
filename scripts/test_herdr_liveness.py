@@ -217,6 +217,29 @@ class HerdrLivenessTests(unittest.TestCase):
                 result = self.observe(Snapshot(screen=gate + "\n" + FRAME), "NEEDS_HUMAN_GATE")
                 self.assertTrue(result["human_gate_signatures"])
 
+    def test_trust_path_is_part_of_the_gate_not_progress(self):
+        hints = "Jump to bottom (click) ↓\nnew task? /clear to save 104.5k tokens\n"
+        for status in ("idle", "working"):
+            for tail in ("", hints):
+                for path in ("  ~/example", "  /tmp/example folder", "  ./project"):
+                    with self.subTest(status=status, tail=tail, path=path):
+                        screen = "Trust this repository?\n" + path + "\n" + tail + FRAME
+                        result = self.observe(Snapshot(status, screen), "NEEDS_HUMAN_GATE")
+                        self.assertIn("TRUST", result["human_gate_signatures"])
+                        self.assertIsNone(result["screen_hash"])
+                        self.assertNotIn(path.strip(), json.dumps(result))
+
+    def test_trust_history_draft_and_ordinary_paths_are_not_gates(self):
+        dialog = "Trust this repository?\n  ~/example"
+        for text in (dialog + "\n✓ Completed", "Output directory\n  ~/example",
+                     "Trust this repository?\n  ✓ Completed", "~~~\n" + dialog + "\n~~~\nDone"):
+            with self.subTest(text=text):
+                result = self.observe(Snapshot("working", text + "\n" + FRAME), "HEALTHY_WORKING")
+                self.assertFalse(result["human_gate_signatures"])
+        draft = self.observe(Snapshot("idle", FRAME.replace("❯ ", "❯ " + dialog)), "UNKNOWN")
+        self.assertEqual("draft", draft["compose_state"])
+        self.assertFalse(draft["human_gate_signatures"])
+
     def test_unregistered_agent_reports_retry_but_never_invites_input(self):
         for status, line, expected in (("idle", BODY, "UNKNOWN"),
                                        ("unknown", RETRY, "API_RETRY_OR_ABORTED")):
