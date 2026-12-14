@@ -1,3 +1,4 @@
+import textwrap
 import unittest
 
 from herdr_roster import compose_check_exit_code, inspect_pane_compose_draft
@@ -133,6 +134,41 @@ class ClaudeP6ComposerTest(unittest.TestCase):
 
                 hint_only = hint + "\n\n" + frame
                 self.assertEqual("empty", inspect_pane_compose_draft(hint_only)["compose_state"])
+
+    def test_claude_wrapped_activity_above_empty_composer(self):
+        hints = ["Jump to bottom (click) ↓", "new task? /clear to save 104.5k tokens"]
+        cursor = "❯\xa0\x1b[0m\x1b[7m \x1b[0m"
+        for width in (57, 119):
+            compact = width == 57
+            bar = "─" * width
+            model = "  [Opus 5 (1M context)]"
+            title = ([model, "  tasks/example git:(ops/sample…"] if compact
+                     else [model + " │ tasks/review git:(ops/topic* ↑13)"])
+            frame = [bar, cursor, bar, *title, "  上下文 " + "░" * (4 if compact else 10) + " 0%",
+                     "  2 CLAUDE.md | 2 规则 | 8 MCPs | 7 钩子",
+                     "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 " + ("…" if compact else "agent")]
+            detail = "" if compact else " after waiting for a response from the upstream service for 30s"
+            retry = f"✻ 504 cooldown probe incomplete{detail} · Retrying in 18s · attempt 9/10"
+            wrapped = textwrap.wrap(retry, width)
+            self.assertEqual(2, len(wrapped))
+            for rows in ([retry[:width], retry[width:]], wrapped, ["Trust this repository?", "  ~/example"],
+                         ["✻ 504 cooldown probe incomplete", "retry the request · Retrying in 0s · attempt", "5/10"]):
+                for tail in ([], hints):
+                    with self.subTest(width=width, rows=rows, tail=tail):
+                        report = inspect_pane_compose_draft("\n".join([*rows, *tail, *frame]))
+                        self.assertEqual("ACTIVE_STATUS_OR_DIALOG", report["reason"])
+                        self.assertEqual(3, compose_check_exit_code(report))
+                        self.assertFalse(report["input_sent"])
+            for history in ([], hints, [*wrapped, "✓ Completed", *hints], ["Review score", "5/10"],
+                            ["The report mentions API error", "  ~/example"],
+                            ["API Error: 503", "The response is complete."]):
+                with self.subTest(width=width, history=history):
+                    report = inspect_pane_compose_draft("\n".join([*history, *frame]))
+                    self.assertEqual(0, compose_check_exit_code(report))
+            for prompt in ("❯ next", cursor + "\nAPI error in my notes"):
+                with self.subTest(width=width, prompt=prompt):
+                    report = inspect_pane_compose_draft("\n".join(frame).replace(cursor, prompt))
+                    self.assertEqual(2, compose_check_exit_code(report))
 
     def test_active_ui_terms_in_multiline_composer_are_draft_text(self):
         screen = self.screen(True)

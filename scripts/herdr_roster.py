@@ -136,6 +136,41 @@ def inspect_codex_composer(raw_lines, lines, index):
     return "unknown", "CODEX_PLACEHOLDER_VISIBLE_BUFFER_UNOBSERVED"
 
 
+def _active_before_composer(rows, width, *, claude):
+    """Follow only the trailing status block, inside the existing 18-row window."""
+    while rows and (not rows[-1].strip() or PRE_BORDER_HINT_RE.fullmatch(rows[-1])):
+        rows.pop()
+    if not rows:
+        return False
+    if not claude:
+        return bool(ACTIVE_UI_RE.match(rows[-1]))
+
+    # Word wrapping can leave just a counter on the last line. A clipped
+    # retry suffix without its header is insufficient evidence of an idle UI.
+    tail = rows[-1].strip()
+    if re.fullmatch(r"(?:attempt|ttempt|tempt|empt|mpt|pt|t) \d+/\d+", tail, re.I):
+        return True
+    counter = re.fullmatch(r"\d+/\d+", tail)
+    if counter and (len(rows) == 1 or re.search(r"\battempt\s*$", rows[-2], re.I)):
+        return True
+    for i in range(len(rows) - 1, -1, -1):
+        row = rows[i].rstrip()
+        if ACTIVE_UI_RE.match(row):
+            return True
+        if not row or row.lstrip().startswith(("✓", "✔", "❯", "›", ">")):
+            break
+        if not i:
+            break
+        # Indented dialog details, hard line breaks and word wrap can all
+        # separate the active header from the bottom of its logical line.
+        previous = rows[i - 1].rstrip()
+        first_word = row.split(maxsplit=1)[0]
+        if not (row[0].isspace() or len(previous) + 1 + len(first_word) > width
+                or previous.endswith("·") or (i == len(rows) - 1 and counter)):
+            break
+    return False
+
+
 def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     """Conservative screen observation, not an atomic permission to send.
 
@@ -189,14 +224,10 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     upper, lower = lines[first].rstrip(), lines[last].rstrip()
     if not COMPOSE_BORDER_RE.fullmatch(lower) or len(upper) != len(lower):
         return result("unknown", "COMPOSER_BOUNDS_MISSING")
-    # Skip Claude's right-aligned hints so a live retry directly above them stays visible.
-    preceding = next(
-        (row for row in reversed(lines[:first])
-         if row.strip() and not PRE_BORDER_HINT_RE.fullmatch(row.strip())),
-        "",
-    )
+    claude = any(row.lstrip().startswith("❯") for row in lines[first + 1:last])
     footer = lines[last + 1:]
-    if ACTIVE_UI_RE.match(preceding) or any(ACTIVE_UI_RE.match(row) for row in footer):
+    if (_active_before_composer(lines[:first], len(lower), claude=claude)
+            or any(ACTIVE_UI_RE.match(row) for row in footer)):
         return result("unknown", "ACTIVE_STATUS_OR_DIALOG")
     footer_text = "\n".join(footer)
     prompts = [(i, PROMPT_LINE_RE.match(lines[i])) for i in range(first + 1, last)]
