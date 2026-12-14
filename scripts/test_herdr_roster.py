@@ -17,6 +17,7 @@ from herdr_roster import (
     apply_roster_manifest,
     audit_snapshot,
     collect_session_snapshot,
+    compose_check_exit_code,
     derive_spatial_codes,
     detect_herdr_caller_env,
     format_pane_label,
@@ -417,6 +418,37 @@ class HerdrRosterTests(unittest.TestCase):
         clean_prompt = "────\n❯ \n────\n  [Opus 5.5] | 上下文 12%"
         res2 = inspect_pane_compose_draft(clean_prompt)
         self.assertFalse(res2["draft_present"])
+
+    def test_agy_drafts_do_not_depend_on_quota_footer(self):
+        bar = "─" * 177
+        arrow = "\x1b[0m\x1b[38;5;12m>\x1b[0m"
+        status = "? for shortcuts".ljust(155) + "Gemini 4 Neon · medium"
+        for body, footer, expected in (
+            (arrow, status, 3), (arrow, "", 3), (arrow + "  ", status, 3),
+            (arrow + " pending", status, 2), (arrow + "\nsecond", status, 2),
+            (arrow + " pending\nsecond", status, 2),
+            (arrow, "esc to cancel   Gemini 4 Neon · medium", 3),
+            (arrow, "  ● 5m timer running\n" + bar + "\n" + status + " · 1 task(s) · /tasks", 3),
+            (arrow, "  1. Yes\n" + status, 3),
+            (arrow + " pending", "esc to cancel    Gemini 4 Neon · medium", 3),
+        ):
+            with self.subTest(body=body, footer=footer):
+                report = inspect_pane_compose_draft("\n".join((bar, body, bar, footer)))
+                self.assertEqual(expected, compose_check_exit_code(report))
+                self.assertFalse(report["input_sent"])
+                self.assertNotIn("pending", json.dumps(report))
+
+    def test_active_status_or_menu_blocks_an_otherwise_empty_frame(self):
+        frame = "────\n❯ \n────\n  [Opus] | 12%"
+        for row in ("✻ 504 cooldown probe · Retrying in 1s · attempt 3/10",
+                    "API Error: 503", "✻ API error · Retrying in 0s · attempt 1/10",
+                    "Running command...", "Allow command?", "  1. Yes", "Trust this repository?",
+                    "  ⣯  Signing in...", "esc to cancel", "  ◐ Bash: still running"):
+            with self.subTest(row=row):
+                report = inspect_pane_compose_draft(row + "\n\n" + frame)
+                self.assertEqual(3, compose_check_exit_code(report))
+        discussion = "The previous client reported API Error: 503.\n\n" + frame
+        self.assertEqual(0, compose_check_exit_code(inspect_pane_compose_draft(discussion)))
 
     def test_ultracode_upper_border_requires_complete_frame(self):
         upper = "──────── ultracode ─"

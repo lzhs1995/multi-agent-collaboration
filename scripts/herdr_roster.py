@@ -46,7 +46,30 @@ COMPOSE_BORDER_RE = re.compile(r"^─{4,}$")
 CLAUDE_ULTRACODE_BORDER = re.compile(r"─{8,} ultracode ─")
 CLAUDE_EMPTY_CURSOR_RE = re.compile(r"(?:\x1b\[0m\x1b\[38;2;153;153;153m)?❯\xa0\x1b\[0m\x1b\[7m \x1b\[0m")
 AGY_EMPTY_PROMPT_RE = re.compile(r"^>(?:\x1b\[0m)?(?: ?\x1b\[7m \x1b\[0m)?$")
-AGY_FOOTER_RE = re.compile(r"(?:Gemini|Claude|GPT) [^\n│|]+ · [^\n│|]* · 周配额 [^\n]+")
+AGY_FOOTER_RE = re.compile(
+    r"(?:Gemini|Claude|GPT) [^\n│|·]+ · [^\n│|·]* · 周配额 (?:[0-9]{1,3}%|-)"
+    r"(?: · 5h (?:[0-9]{1,3}%|-) · 上下文 [0-9]{1,3}(?:\.[0-9]+)?%)?"
+)
+# This is the clipped five-row layout, not a wrapped version of the full HUD.
+CLAUDE_57_FOOTER_RE = re.compile(
+    r"  \[Opus 5 \(1M context\)\]\n"
+    r"  [\w./~+-]+ git:\([\w/.*+↑↓ -]+…\n"
+    r"  上下文 [█░]{4} (?:100|[0-9]{1,2})%\n"
+    r"  [0-9]+ CLAUDE\.md \| [0-9]+ 规则 \| [0-9]+ MCPs \| [0-9]+ 钩子\n"
+    r"  ⏵⏵ bypass permissions on \(shift\+tab to cycle\) · ← [1-9][0-9]* …"
+)
+ACTIVE_UI_RE = re.compile(
+    r"^\s*(?:[✻✽✶✳●⎿⠁-⣿]\s*)?(?:API ?error\b|(?:429|50[234]) cooldown probe\b|"
+    r"Retrying in [0-9]+s\b|Running command\b|esc to (?:cancel|interrupt)\b|◐ |"
+    r"Signing in\b|Login required\b|Allow command\?|Trust this repository\?|"
+    r"Select a model\b|Choose an option\b|[0-9]+[.)] (?:Yes|No|Allow|Continue)\b)",
+    re.IGNORECASE,
+)
+PRE_BORDER_HINT_RE = re.compile(
+    r"^\s*(?:new task\? /clear to save [0-9]+(?:\.[0-9]+)?k tokens|"
+    r"Jump to bottom \(click\) ↓)\s*$",
+    re.IGNORECASE,
+)
 MODEL_STATUS_RE = re.compile(r"  \[(?:Opus|Sonnet|Haiku)[^\]\n]*\]\s*\|\s*(?:上下文\s*)?\d{1,3}%\s*")
 CLAUDE_FOOTER_RE = re.compile(
     r"  \[Opus (?:[0-9]+\.[0-9]+|5 \(1M context\))\] │ [\w./~+-]+ git:\([\w/.*+↑↓ -]+\)"
@@ -113,6 +136,41 @@ def inspect_codex_composer(raw_lines, lines, index):
     return "unknown", "CODEX_PLACEHOLDER_VISIBLE_BUFFER_UNOBSERVED"
 
 
+def _active_before_composer(rows, width, *, claude):
+    """Follow only the trailing status block, inside the existing 18-row window."""
+    while rows and (not rows[-1].strip() or PRE_BORDER_HINT_RE.fullmatch(rows[-1])):
+        rows.pop()
+    if not rows:
+        return False
+    if not claude:
+        return bool(ACTIVE_UI_RE.match(rows[-1]))
+
+    # Word wrapping can leave just a counter on the last line. A clipped
+    # retry suffix without its header is insufficient evidence of an idle UI.
+    tail = rows[-1].strip()
+    if re.fullmatch(r"(?:attempt|ttempt|tempt|empt|mpt|pt|t) \d+/\d+", tail, re.I):
+        return True
+    counter = re.fullmatch(r"\d+/\d+", tail)
+    if counter and (len(rows) == 1 or re.search(r"\battempt\s*$", rows[-2], re.I)):
+        return True
+    for i in range(len(rows) - 1, -1, -1):
+        row = rows[i].rstrip()
+        if ACTIVE_UI_RE.match(row):
+            return True
+        if not row or row.lstrip().startswith(("✓", "✔", "❯", "›", ">")):
+            break
+        if not i:
+            break
+        # Indented dialog details, hard line breaks and word wrap can all
+        # separate the active header from the bottom of its logical line.
+        previous = rows[i - 1].rstrip()
+        first_word = row.split(maxsplit=1)[0]
+        if not (row[0].isspace() or len(previous) + 1 + len(first_word) > width
+                or previous.endswith("·") or (i == len(rows) - 1 and counter)):
+            break
+    return False
+
+
 def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     """Conservative screen observation, not an atomic permission to send.
 
@@ -129,7 +187,7 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
         return result("unknown", "SCREEN_MISSING")
     clean = ANSI_CSI_RE.sub("", screen_text).replace("\r\n", "\n")
     # Unhandled terminal controls can move/hide text; do not guess.
-    if any(ord(c) < 32 and c not in "\n\t" for c in clean):
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", clean):
         return result("unknown", "UNSUPPORTED_TERMINAL_CONTROL")
     raw_lines = screen_text.replace("\r\n", "\n").splitlines()[-18:]
     lines = clean.splitlines()[-18:]
@@ -166,11 +224,17 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
     upper, lower = lines[first].rstrip(), lines[last].rstrip()
     if not COMPOSE_BORDER_RE.fullmatch(lower) or len(upper) != len(lower):
         return result("unknown", "COMPOSER_BOUNDS_MISSING")
+    claude = any(row.lstrip().startswith("❯") for row in lines[first + 1:last])
     footer = lines[last + 1:]
-    footer_text = "\n".join(footer).rstrip()
+    if (_active_before_composer(lines[:first], len(lower), claude=claude)
+            or any(ACTIVE_UI_RE.match(row) for row in footer)):
+        return result("unknown", "ACTIVE_STATUS_OR_DIALOG")
+    footer_text = "\n".join(footer)
     prompts = [(i, PROMPT_LINE_RE.match(lines[i])) for i in range(first + 1, last)]
     prompts = [(i, match) for i, match in prompts if match is not None]
-    if not prompts and COMPOSE_BORDER_RE.fullmatch(upper) and AGY_FOOTER_RE.fullmatch(footer_text):
+    # Visible text is evidence of a draft even if the AGY footer is new.
+    # Only the observed quota layout can establish an empty AGY composer.
+    if not prompts and COMPOSE_BORDER_RE.fullmatch(upper):
         agy_prompts = [(i, AGY_PROMPT_RE.match(lines[i])) for i in range(first + 1, last)]
         agy_prompts = [(i, match) for i, match in agy_prompts if match is not None]
         if len(agy_prompts) != 1:
@@ -181,7 +245,8 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
         contents = [lines[i].strip() for i in range(first + 1, last) if i != index]
         if any(contents):
             return result("draft", "MULTILINE_COMPOSER_CONTENT")
-        if contents or not AGY_EMPTY_PROMPT_RE.fullmatch(raw_lines[index]):
+        if (contents or not AGY_EMPTY_PROMPT_RE.fullmatch(raw_lines[index])
+                or not AGY_FOOTER_RE.fullmatch(footer_text)):
             return result("unknown", "MULTILINE_OR_STALE_COMPOSER")
         return result("empty", "VISIBLE_EMPTY_BOUNDED_COMPOSER")
     if len(prompts) != 1:
@@ -194,16 +259,20 @@ def inspect_pane_compose_draft(screen_text: str) -> dict[str, Any]:
                 if i != index]
     if any(contents):
         return result("draft", "MULTILINE_COMPOSER_CONTENT")
+    if len(lower) == 57:
+        if (not contents and upper == lower and CLAUDE_EMPTY_CURSOR_RE.fullmatch(raw_lines[index])
+                and CLAUDE_57_FOOTER_RE.fullmatch(footer_text)):
+            return result("empty", "VISIBLE_EMPTY_BOUNDED_COMPOSER")
+        return result("unknown", "NARROW_COMPOSER_UNCONFIRMED")
     simple_footer = all(not line.strip() or MODEL_STATUS_RE.fullmatch(line) for line in footer)
     status = CLAUDE_FOOTER_RE.fullmatch(footer_text)
     # The active empty cursor is a single inverse-video space. Requiring the
     # full raw row also distinguishes a blank that a user typed next to it.
     empty_cursor = CLAUDE_EMPTY_CURSOR_RE.fullmatch(raw_lines[index])
-    timed_activity = status and status["timer"] and (
-        status["running"] or (status["tools"] and CLAUDE_ULTRACODE_BORDER.fullmatch(upper))
-    )
+    completed_tools = (status and status["timer"] and status["tools"]
+                       and CLAUDE_ULTRACODE_BORDER.fullmatch(upper))
     measured_footer = (lines[index].strip() == "❯" and status
-                       and (empty_cursor or timed_activity))
+                       and (empty_cursor or completed_tools))
     if empty_cursor and not any(line.strip() for line in footer):
         return result("unknown", "CLAUDE_FOOTER_MISSING")
     if contents or not (simple_footer or measured_footer):
