@@ -12,11 +12,12 @@ roles and duties, preview it with `--dry-run`, then apply it in the owning
 session. A running CLI missing from Herdr's agent list needs process detection
 before it can receive a short code.
 
-Before sending, use `herdr-compose-check --session "$session" --pane "$pane"`
-with the session and pane verified in the roster. On exit 0, send once with
-`herdr --session "$session" agent prompt "$code" "$message"`. Preserve the
-input on exit 2 (draft) or 3 (unknown). A finite `herdr agent wait` can
-observe a registered peer; verify the assigned result in its original record.
+Before sending, verify the original identity, registration and explicit `idle`
+status. Immediately check `herdr-roster check-draft --session "$session" --pane "$pane"`.
+Preserve drafts (exit 2) and unknown input (exit 3). Only an authorized message
+with `empty` (exit 0) may go once via
+`herdr --session "$session" agent prompt "$code" "$message"`. This check cannot
+prevent a concurrent edit. If the checks fail, leave a shared handoff.
 
 For a new collaborative task, read the shared
 [contract](../../references/collaboration-contract-core.md),
@@ -50,28 +51,36 @@ three-round ceiling for ordinary revision. Do not duplicate that contract here.
    following [explicit naming](../../references/herdr-explicit-naming.md); display
    names, focus and outer cmux surfaces never replace native session identity.
 3. Before a message, recheck that identity and actual input state. Use the
-   official `agent prompt` route; no second sender framework. Never send `Tab`
-   to a Codex target to submit or repair delivery (`Tab` queues until turn end;
-   submit once via the documented Enter route). Preserve real
+   official `agent prompt` route. Never send `Tab` or `Enter` to a Codex
+   target to submit or repair delivery. Preserve real
    drafts and dialogs. Existing user authorization applies to known approval
    questions; unknown questions remain pending. Never reset a peer to fix delivery.
 4. Send a concrete question directly. For an explicitly required formal artifact,
    send its task ID and pinned input/assignment path; the receiver reads the body.
    Ordinary chat does not require a report file. Use the official history fallback
    only if a completed response cannot otherwise be recovered.
-5. Observe with finite native waits, at most 30 seconds per foreground observation
-   and within the task's original deadline. `--until blocked` is only for waiting
-   for a question. A settled old turn or `idle/done` does not prove this assignment
-   or background work finished. A timeout/stall never authorizes a blind resend.
+5. Follow [Herdr liveness](../../references/collaboration-contract-core.md#herdr-liveness)
+   within the original deadline. For a registered working peer, wait in segments
+   of up to 30 seconds. Stop waiting on `idle`, `done` or `blocked`. Verify the
+   actual result. On a missed observation window or early idle without the
+   expected result, run the read-only diagnosis once.
+
+   `herdr --session "$session" agent wait "$code" --until idle --until done --until blocked --timeout 30000`
+
+   `herdr-roster liveness --session "$session" --pane "$pane" --json`
+
+   API errors, retries, human gates and exits stop automatic contact. Record
+   the cause and report `[PEER_STALLED]` once. Never use raw terminal input for
+   an unregistered or busy peer, a draft or an uncertain state.
 6. Confirm the original receiver's new native message when claiming reception;
    read its response or output before integrating it. The supervisor records
    the actual scoped decision, outstanding items and next dependency. No ACK loop.
 
-7. Follow the shared contract's executor-initiated requests within an active,
-   assigned overall task: ask once for a bounded next item or a specific decision,
-   combine with a relevant delivery notice, and respect its pending/closed states.
-   No periodic ACK loop does not mean waiting silently; overall completion does
-   not create a new assignment.
+7. Only the original controller can reserve either of the two shared
+   `[CHECKIN]` / `[REASK]` slots before an authorized idle inquiry. Follow the
+   [timing and reservation rules](../../references/collaboration-contract-core.md#herdr-liveness).
+   Answer with work status only. Child `[DONE]` closes that task. Request a next
+   item only under an authorized, open parent task.
 
 Keep the actual native representation: a queue enqueue, rendered mid-turn
 attachment and independent user turn are different records. If a client renders
@@ -112,7 +121,7 @@ For inward task allocation, reuse and normal closure of finished owned panes, re
 
 ## Deterministic Orchestrator Plane (mac-orch v0.6.0)
 
-Keep single-turn `<50 line` edits in the current pane, and use direct `herdr agent prompt` (after `herdr-roster audit` and `herdr-compose-check`) for lightweight bounded questions or `blind-peer` reviews among existing context-bearing peers.
+Keep single-turn `<50 line` edits in the current pane. Apply the same audit, identity, idle and draft checks to lightweight questions and `blind-peer` reviews.
 
 Switch to `python3 <repo_or_release>/scripts/mac_orch.py` (`~/.local/bin/mac-orch` is available after explicit user-approved `python3 <repo_or_release>/scripts/install_mac_orch.py --apply`) when parallel slices edit overlapping repositories or contend for `stata-workbench:17485`, `rstudio-clauder:default`, `word-zotero`, or local ports:
 
@@ -126,4 +135,4 @@ Switch to `python3 <repo_or_release>/scripts/mac_orch.py` (`~/.local/bin/mac-orc
 
 Use [`herdr-ref`](../herdr-ref/SKILL.md) to turn what the user pastes or types into exact panes. When a message contains `@herdr-targets[...]{...}`, a `@pC [... pane=w1:pC ...]` line, or short codes such as `@pB`, `@LU`, `@t2-codex`, run `herdr-ref resolve <tokens> --json` first and echo the resolved `session`, `pane_id` and agent name in your first sentence; a ref that names another session (`session=stata`, `stata/w1:p1`) resolves there. Position codes (`@LU`, `@RD`, …) are scoped to the current tab; on exit 3 (not found or ambiguous) ask the user instead of guessing.
 
-When the user assigns roles this way, a common split is: an AGY seat supervises (dispatch, acceptance, user summary), a Claude seat does the main implementation and final review, and Codex seats take only bounded single-turn checks whose inputs are already on disk (about five minutes at most, no open-ended polling or `/goal`). Every executor pushes `[DONE:<task_id> ...]` to its supervisor when it finishes, after `herdr-compose-check` shows the supervisor composer `empty`; otherwise it leaves the result file for the supervisor to collect.
+When the user assigns roles this way, an AGY seat often supervises dispatch, acceptance and the user summary. A Claude seat handles the main implementation and final review. Codex seats take bounded single-turn checks whose inputs are already on disk (about five minutes at most, no open-ended polling or `/goal`). Each executor reports `[DONE:<task_id> ...]` once through the checks above or leaves the result file for the supervisor to collect.

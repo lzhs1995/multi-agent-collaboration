@@ -11,7 +11,8 @@ import sys
 import time
 
 
-POLL = "Use herdr agent wait on the registered target, or wait for its completion message."
+POLL = ("Use herdr agent wait on the registered target with --timeout 30000. "
+        "For a single read-only diagnosis, use herdr-roster liveness --session SESSION --pane PANE.")
 UNREGISTERED = "Herdr has not recognized the target. The pane read may proceed."
 FALLBACK = "Registered target: prefer the draft check and herdr agent prompt. Protected terminal fallback may proceed."
 UNKNOWN = "Herdr roster unavailable or target ambiguous. Continuing with the sender's existing draft checks."
@@ -102,23 +103,55 @@ def pane_read_target(args):
     return None
 
 
+def _commands_with_delay(command):
+    """A sleep delays the next iteration even when the read comes first."""
+    from cmux_agent_panel_guard import _shell_launch_segments
+
+    slept = False
+    depth = 0
+    loop = []
+    # Buffer only the current outer loop. Its condition and nested statements
+    # repeat together, but its sleep must not affect later independent commands.
+    for segment in _shell_launch_segments(command):
+        # Match reserved words before shlex removes quotes.
+        while match := re.match(r"\s*(while|until|for|done|do|if|then|elif|else|!)(?=\s|$)", segment):
+            keyword = match[1]
+            segment = segment[match.end():]
+            if keyword in {"while", "until", "for"}:
+                depth += 1
+                if keyword == "for":  # The variable and word list are data.
+                    segment = ""
+                    break
+            elif keyword == "done" and depth:
+                depth -= 1
+                if not depth:
+                    delayed = slept or any(os.path.basename(argv[0]) == "sleep" for argv in loop)
+                    for argv in loop:
+                        yield argv, delayed
+                    loop.clear()
+        args = shlex.split(segment)
+        while args and args[0] == "command":
+            args.pop(0)
+        if not args:
+            continue
+        if depth:
+            loop.append(args)
+        else:
+            slept |= os.path.basename(args[0]) == "sleep"
+            yield args, slept
+    # An incomplete loop gives no evidence of a subsequent iteration.
+    for args in loop:
+        slept |= os.path.basename(args[0]) == "sleep"
+        yield args, slept
+
+
 def operations(command):
     """Find literal CLI invocations, without running shell expansions or parsing message bodies."""
     if "herdr" not in command or "<<" in command:
         return []
-    from cmux_agent_panel_guard import _shell_launch_segments
-
     calls = []
-    slept = False
-    for segment in _shell_launch_segments(command):
-        args = shlex.split(segment)
-        while args and args[0] in {"command", "then", "do", "if", "while"}:
-            args.pop(0)
-        if not args:
-            continue
+    for args, slept in _commands_with_delay(command):
         binary = os.path.basename(args.pop(0))
-        if binary == "sleep":
-            slept = True
         if binary != "herdr":
             continue
         session, args = split_session(args)

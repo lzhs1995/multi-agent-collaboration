@@ -38,6 +38,62 @@ class HygieneTest(unittest.TestCase):
         self.assertEqual("warn", self.action("sleep 5 && /opt/homebrew/bin/herdr pane read w1:p2"))
         self.assertEqual("allow", self.action("herdr pane read w1:p1 --lines 10"))
 
+    def test_loop_reads_in_both_orders_use_the_selected_session(self):
+        def query(session, group, deadline):
+            self.assertEqual("agent", group)
+            return self.rows[group] if session == "registered" else []
+
+        for tool in ("Bash", "functions.exec_command"):
+            for session, expected in (("registered", "deny"), ("other", "warn")):
+                agent = f"herdr --session {session} agent read reviewer"
+                pane = f"herdr pane read --source visible w1:p1 --session={session} | tail -2"
+                for command in (
+                    f"while true; do {agent}; sleep 30; done",
+                    f"while true; do sleep 30; {agent}; done",
+                    f"for i in 1 2; do {pane}; /bin/sleep 30; done",
+                    f"for i in 1 2; do /bin/sleep 30; {pane}; done",
+                    f"until {agent}; do sleep 1; done",
+                    f"while ! {agent}; do sleep 1; done",
+                    f"while true\ndo\nif test -e flag; then command {agent}; fi\nsleep 1\ndone",
+                ):
+                    with self.subTest(tool=tool, command=command):
+                        action, reason = guard.evaluate(event(command, tool), query)
+                        self.assertEqual(expected, action)
+                        if action == "deny":
+                            self.assertIn("herdr agent wait", reason)
+                            self.assertIn("herdr-roster liveness", reason)
+                        else:
+                            self.assertEqual(guard.UNREGISTERED, reason)
+
+    def test_loop_delay_is_scoped_to_its_own_loop(self):
+        read = "herdr pane read w1:p1"
+        delay = "for i in 1 2; do sleep 1; done"
+        for command in (
+            f"{read}; sleep 1", f"{read}; {delay}", f"{delay}; {read}",
+            f"while true; do {read}; done; sleep 1",
+            f"{delay}; while true; do {read}; done",
+            f"while true; do {read}; done; {delay}",
+            f"while true; do {read}; echo 'sleep 1'; done",
+            f"echo 'while true; do {read}; sleep 1; done'",
+            f"herdr agent prompt reviewer 'example: while true; do {read}; sleep 1; done'",
+            f"while true; do echo '{read}'; sleep 1; done",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual("allow", self.action(command))
+        self.assertEqual([], self.calls)
+
+        nested = ("while true; do for i in 1 2; do herdr agent read reviewer; done; "
+                  "sleep 1; done; herdr pane read w1:p2")
+        self.assertEqual([(None, "reviewer", "read")], guard.operations(nested))
+
+    def test_wait_and_liveness_never_count_as_delayed_reads(self):
+        for command in ("herdr agent wait reviewer --until idle --timeout 30000",
+                        "herdr-roster liveness --session home --pane w1:p1 --json"):
+            for invocation in (command, "sleep 1; " + command, f"while true; do {command}; sleep 1; done"):
+                with self.subTest(invocation=invocation):
+                    self.assertEqual("allow", self.action(invocation))
+        self.assertEqual([], self.calls)
+
     def test_pane_read_options_before_target_with_trailing_session(self):
         self.assertEqual([("other", "w1:p2", "read")], guard.operations(
             "sleep 1; herdr pane read --source visible --lines=1 --ansi w1:p2 --session other"))

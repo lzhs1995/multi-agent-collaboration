@@ -10,7 +10,7 @@ Start with the [shared contract](references/collaboration-contract-core.md),
 [task profile selection](references/collaboration-profiles.md).
 
 - Existing task: retain its registered controller, original attempts and evidence.
-- New Herdr task: read [Herdr collaboration](skills/herdr-collaboration/SKILL.md) and use the [Herdr fast-path](references/herdr-fast-path.md) (`herdr agent prompt` after checking for an empty compose prompt).
+- For a new Herdr task, read [Herdr collaboration](skills/herdr-collaboration/SKILL.md) and apply its identity, idle and draft checks before using the [Herdr fast-path](references/herdr-fast-path.md).
 - New plain cmux or independent terminal task: read the
   [cmux collaboration skill](skills/cmux-collaboration/SKILL.md) (uses same-release `official_codex` identity checks for `codex-aarch64-apple-darwin`).
 - Availability continuity across three runtime states (see [shared contract](references/collaboration-contract-core.md)):
@@ -29,13 +29,17 @@ No environment variable enrolls a task or changes old hooks. Do not switch the
 global CURRENT merely to enable Herdr. Source changes, installation, client
 loading, native reception and business acceptance are separate evidence.
 
-The Herdr profile adds no periodic reask, ACK loop or required three-round
-consensus. New nested tasks use the requested 60-second progress visibility
-and bounded review rules in the nested coordination reference; a progress
-observation does not resend a prompt or wake a model. Existing explicitly
-registered workflows retain their contracts.
-Use only useful independent review, preserve drafts and original sessions, and
-continue independent authorized work during finite observations.
+For an outstanding Herdr result, follow the [bounded observation rules](references/collaboration-contract-core.md#herdr-liveness).
+While a registered peer works, use `herdr agent wait "$code" --until idle --until done --until blocked --timeout 30000`
+in segments of up to 30 seconds. At a missed window, run `herdr-roster liveness` once.
+On an API error, retry, human gate or exit, stop automatic contact and report
+`[PEER_STALLED]` once. Only the original controller may reserve an authorized
+`[CHECKIN]` or `[REASK]` for a verified idle peer. Both directions share two
+slots per attempt. Never answer one with another or fall back to terminal input.
+Ordinary sessions have no periodic reask or ACK loop. Use independent review
+where useful, with no required three-round consensus. Preserve drafts and
+original sessions and continue independent work. Nested teams keep their
+60-second progress visibility and bounded review rules.
 
 Read-only profile helper: `python3 -B scripts/collaboration_profile.py route`.
 Herdr identity helper: `python3 -B scripts/collaboration_profile.py check-herdr --target /absolute/target.json`.

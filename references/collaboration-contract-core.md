@@ -54,12 +54,14 @@ For multi-chapter handoffs, validate structural delta completeness offline with 
 ### Executor-initiated requests
 
 Within an explicitly assigned collaboration whose overall task remains active,
-an executor proactively sends its designated supervisor one concrete request
+an executor prepares one concrete request for its designated supervisor
 when it has delivered or frozen its assigned work and can take a bounded next
 item, when it has no assigned work within that active scope, or when a specific
 question needs the supervisor's decision. State the delivered result and any
-open items, then the proposed next item or exact question. Combine this with an
-applicable delivery notice. Reuse the original artifact version/hash for formal
+open items, then the proposed next item or exact question. Send it through the
+authorized channel when eligible. For Herdr follow [the inquiry rules](#herdr-liveness)
+under the open parent task. A child delivery notice remains a separate result.
+Reuse the original artifact version/hash for formal
 deliverables; an ordinary question needs no new report or fingerprint file.
 Continue authorized independent work while the answer is pending.
 
@@ -72,8 +74,10 @@ unresolved dependency or material new problem within existing authority, or an
 explicit cadence for an overall task that is still active. Ordinary clock ticks,
 supervisor milestones and unrelated state changes are not new requests.
 
-For the same non-urgent request and unchanged state, any authorized repeat
-reminder is at least 60 seconds apart; elapsed time alone does not authorize it.
+For the same non-urgent request and unchanged state, space any authorized repeat
+reminders at least 60 seconds apart. [Herdr liveness](#herdr-liveness) requires
+at least 180 seconds between its two inquiries. Elapsed time alone never
+authorizes a message.
 Report a material new blocker, authorization withdrawal or immediate write risk
 promptly, without this delay. Keep any unknown earlier operation separately
 unresolved. This behavioral duty is shared by Herdr and cmux; only the transport
@@ -149,11 +153,96 @@ Send substantive task-ready, result-ready, blocked or changed-decision events
 once with a stable event ID and the original body/artifact reference. An observer
 may report stale progress, but silence alone is not proof of executor failure.
 
-Within already authorized collaboration, either side may send a relevant
-clarification or correction while work continues. Use supported queued delivery
-at the actual recipient; preserve drafts and do not force an interruption.
+Within already authorized collaboration, either side may offer a relevant
+clarification or correction while work continues. Preserve drafts and avoid
+interruptions. Use the registered transport. For Herdr, leave a shared handoff
+when the recipient is busy or any of the checks below fail.
 Reception, body reading and acceptance remain separate, including for queued
 messages. A request for acknowledgement must not become an ACK-of-ACK chain.
+
+### Herdr liveness
+
+The original controller observes an outstanding assignment or decision under
+its registered task and attempt. Keep the deadline, prior observations and
+message history across restarts. Ordinary sessions stay outside this policy.
+Never start a timer, new controller or continuation loop to check a peer.
+
+**Wait for a result.** Check the original receipt and agreed output first.
+While a registered peer is working, use the following native wait in segments
+of at most 30 seconds (the CLI takes milliseconds). Shorten the last segment
+to the remaining time.
+
+`herdr --session "$session" agent wait "$code" --until idle --until done --until blocked --timeout 30000`
+
+Use observation windows of 90, 180 and 300 seconds as work continues. Stop at
+the earlier of the original deadline and 20 minutes from the start of observation.
+On an early state change, check the result immediately. Never repeat a wait
+that returns immediately or poll with a loop combining `sleep` and a pane or
+agent read in either order. An unregistered peer can only be diagnosed.
+
+**Diagnose once** at a missed window or early idle with an outstanding result.
+Use `herdr-roster liveness --session "$session" --pane "$pane" --json` with a
+verified wrapper, or run the matching source from the repository root.
+
+```sh
+python3 -B scripts/herdr_roster.py liveness --session "$session" --pane "$pane" --json
+```
+
+For a file deliverable add `--artifact /absolute/file --task-started-at RFC3339`.
+For a notification only, omit both. The controller can supply its previous
+report via `--baseline /absolute/previous.json` (up to 16 KiB) for the same
+task, attempt, peer identities, working turn and expected output. Discard the
+comparison if the socket, pane, terminal, native session, foreground PID or
+process group changes, or the clock goes backwards. Carry forward the last
+real progress time. Animations, timers and revision counters do not reset it.
+
+The read-only command returns `herdr-roster-liveness-v1` JSON. It samples one
+visible frame using an 8-second total limit, up to 128 KiB of screen data and
+1 MiB per roster response. It writes nothing, sends no keys and omits screen
+text. Exit 0 includes explicit faults. Exit 3 indicates insufficient evidence
+and exit 2 indicates invalid arguments. No exit code authorizes delivery.
+
+| Observed state | Controller action |
+| --- | --- |
+| `UNKNOWN` | Verify the target and evidence. If unresolved, leave the handoff and stop. |
+| `DEAD_SHELL_ONLY`, `NEEDS_HUMAN_GATE` or `API_RETRY_OR_ABORTED` | Stop all automatic contact immediately, even if status says `working`. Record the cause on the original attempt. |
+| `ARTIFACT_READY_NOTICE_MISSING` | Inspect the expected version, hash, contents and original receipt. A fresh nonempty file is only a candidate. Check it independently even when a fault takes priority. |
+| `STALE_WORKING_SUSPECT` | Stop waiting after comparable observations show no meaningful progress for at least 180 seconds (default and minimum `--stale-after-seconds`). Report the evidence without restarting or replacing the peer. |
+| `HEALTHY_WORKING` | Keep working independently. Retain the first sample as a baseline and wait within the remaining budget. |
+| `SILENT_IDLE_OR_RECOVERABLE` | Check the outstanding result and the inquiry rules below. |
+
+An API error, retry, human gate or exit stays recorded even after the error
+scrolls away or a launcher reports `idle` again. Only the original owner can
+clear that stop after verifying human recovery. Never change a gateway, resume
+a peer or send even a single automated inquiry on a stopped attempt.
+
+**Bound idle inquiries.** Only use these for an authorized, still-open task
+with a missing result or decision and a verified idle recipient.
+
+1. Wait at least 90 seconds for the first `[CHECKIN]`. Name the one missing
+   file, receipt or decision. A project-authorized `[REASK]` may start after
+   60 seconds without a new assignment or answer. Propose exactly one concrete
+   next item with its target file or check. A second inquiry of either kind
+   requires at least 180 seconds since the first and continuing authorization.
+2. Before sending, the original controller must durably reserve a sequence
+   number against `(task_id, attempt, unordered_peer_pair)`. Both directions
+   and both message kinds share **at most two** reservations. Serialize them.
+   Without a reliable record, send nothing. Record the outcome. If uncertain,
+   reconcile the same attempt and never retry blindly or reclaim the slot.
+3. Immediately recheck registration, the original identity, explicit `idle`
+   and `herdr-roster check-draft --session "$session" --pane "$pane"`. Require
+   `empty` and exit 0. Send once via `herdr --session "$session" agent prompt "$code" "$message"`.
+   The check and send are separate. For a draft, busy or unregistered peer,
+   identity change or unknown input, leave a shared handoff. Never substitute
+   raw terminal input, queued keys or a Codex Tab.
+4. Reply to `[CHECKIN:...]` or `[REASK:...]` with business status only. Never
+   trigger a reciprocal inquiry. A child `[DONE]` ends its observation. Only an
+   open parent task with its own authority can request another item.
+
+On a fault, stalled work, exhausted budget or deadline, finish independent
+work and report `[PEER_STALLED]` or `[SUPERVISOR_STALLED]` once through the
+original reporting channel. If unavailable, leave a shared checkpoint and
+report to the user. With no event source or remaining work, end the turn.
 
 ### Task withdrawal and the write boundary
 

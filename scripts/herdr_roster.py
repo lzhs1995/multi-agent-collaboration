@@ -13,6 +13,11 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
+import selectors
+import stat
+import time
 import json
 import os
 from pathlib import Path
@@ -501,6 +506,349 @@ def infer_process_kind(process_info: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+LIVENESS_SCHEMA = "herdr-roster-liveness-v1"
+LIVE_ACTIONS = {
+    "DEAD_SHELL_ONLY": "circuit_break_and_escalate",
+    "NEEDS_HUMAN_GATE": "human_action_required",
+    "API_RETRY_OR_ABORTED": "circuit_break_and_escalate",
+    "ARTIFACT_READY_NOTICE_MISSING": "inspect_artifact",
+    "STALE_WORKING_SUSPECT": "stop_wait_and_report",
+    "HEALTHY_WORKING": "bounded_wait",
+    "SILENT_IDLE_OR_RECOVERABLE": "bounded_checkin_candidate",
+}
+LIVE_ERRORS = re.compile(
+    r"(?P<API_ERROR>API ?error\b)|(?P<COOLDOWN>(?:429|50[234]) cooldown probe\b)|"
+    r"(?P<RETRY>Retrying in \d+(?:\.\d+)?s\b)|(?P<LIMIT>rate limit\b|overloaded\b)|"
+    r"(?P<DISCONNECT>stream disconnected\b|ECONNREFUSED\b|turn aborted\b)|"
+    r"(?P<OTHER_CLIENT>This conversation is open in another app\b)", re.I)
+LIVE_GATES = re.compile(
+    r"(?P<LOGIN>Signing in\b|Login required\b|Sign in to\b)|"
+    r"(?P<TRUST>Trust this (?:repository|folder)\?|Hooks need review\b|Do you trust\b)|"
+    r"(?P<APPROVAL>Allow command\?|Do you want to (?:proceed|allow)|Approval required\b|"
+    r"Permission required\b|Select a model\b|Choose an option\b|\d+[.)] (?:Yes|No|Allow|Continue)\b)", re.I)
+LIVE_BUSY = re.compile(
+    r"(?P<AGY_CANCEL>esc to cancel\b)|(?P<INTERRUPT>esc to interrupt\b)|"
+    r"(?P<RUNNING>(?:\d+/\d+ steps · )?Running(?: command| \()|◐ |Working\b|Thinking\b|"
+    r"(?:\[\d{2}:\d{2}:\d{2}\] )?\d+[smh] timer running|\d+ task\(s\) · /tasks)", re.I)
+
+
+def _read_liveness_command(argv, *, deadline, limit):
+    """Bound the pipe while reading. All subprocesses share one monotonic deadline."""
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired(argv, 8)
+        return seconds
+
+    remaining()
+    data = bytearray()
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, bufsize=0) as child:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    if not selector.select(remaining()):
+                        raise subprocess.TimeoutExpired(argv, 8)
+                    chunk = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise RosterError("LIMIT_EXCEEDED", "Response too large")
+            if child.wait(timeout=remaining()):
+                raise RosterError("SOURCE_UNAVAILABLE", "Herdr read failed")
+        finally:
+            if child.poll() is None:
+                child.kill()
+    return bytes(data)
+
+
+def _instant(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})", value):
+        raise ValueError("Expected RFC3339 timestamp")
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _artifact_facts(path, started):
+    facts = dict(kind="not_requested", bytes=None, mtime_ns=None, fresh=None)
+    if path is None:
+        return facts
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return dict(facts, kind="missing")
+    except OSError:
+        return dict(facts, kind="unavailable")
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return dict(facts, kind="invalid")
+    fresh = None if started is None else info.st_mtime_ns >= int(started.timestamp() * 1_000_000_000)
+    return dict(kind="old" if fresh is False else "candidate", bytes=info.st_size,
+                mtime_ns=info.st_mtime_ns, fresh=fresh)
+
+
+def _live_frame(text):
+    """Use one frame. Never include the composer or its continuation in progress."""
+    compose = inspect_pane_compose_draft(text)
+    rows = ANSI_CSI_RE.sub("", text).splitlines()
+    if (not any(row.strip() for row in rows) or len(rows) > 30
+            or compose["reason"] == "UNSUPPORTED_TERMINAL_CONTROL"):
+        raise RosterError("INVALID_FRAME", "Incomplete terminal observation")
+    borders = [i for i, row in enumerate(rows) if COMPOSE_BORDER_RE.fullmatch(row.rstrip())
+               or CLAUDE_ULTRACODE_BORDER.fullmatch(row.rstrip())]
+    # A timer or task strip can add a third horizontal rule below AGY's prompt.
+    frames = [(a, b) for a, b in zip(borders, borders[1:])
+              if a + 1 < b and re.match(r"^\s*[›»❯>]", rows[a + 1])]
+    width = None
+    if frames:
+        first, last = frames[-1]
+        width = len(rows[last].rstrip())
+        body, footer = rows[:first], rows[last + 1:]
+    else:
+        # Unbounded Codex prompts and partial frames have no trustworthy footer.
+        stop = next((i for i, row in enumerate(rows) if re.match(r"^\s*[›»❯>]", row)), len(rows))
+        body, footer = rows[:stop], []
+    clean = []
+    fenced = False
+    for row in body:
+        line = row.strip()
+        if line.startswith(('~~~', chr(96) * 3)):
+            fenced = not fenced
+            continue
+        if not fenced and line and not PRE_BORDER_HINT_RE.fullmatch(line):
+            # Join only a full-width line in a diagnostic, never a completed response.
+            if (width and clean and len(clean[-1]) % width == 0
+                    and not re.match(r"[✓✔●✻✽✶✳❯>]", line)
+                    and LIVE_ERRORS.match(clean[-1].lstrip("✻✽✶✳●○⎿⚠ "))):
+                clean[-1] += line
+            else:
+                clean.append(line)
+    # An error can wrap across rows. Count only the trailing diagnostic
+    # block, ending at a later response or completed tool.
+    active = len(clean) - 1
+    while active > 0 and re.match(r"^(?:[·…] |(?:attempt|ttempt|tempt|empt|mpt|pt|t) \d+/\d+|retry the |in \d+s|\d+/\d+$|to retry|\(https?://)", clean[active], re.I):
+        active -= 1
+    errors, gates, busy, progress = set(), set(), set(), []
+    for i, line in enumerate(clean + footer):
+        # Only the active tail and footer may assert a local failure. A peer's
+        # status quoted in a completed reply is not a local diagnostic.
+        value = re.sub(r"^\s*[✻✽✶✳●○⎿⚠⠁-⣿]*\s*", "", line)
+        error, gate, activity = LIVE_ERRORS.match(value), LIVE_GATES.match(value), LIVE_BUSY.match(value)
+        if i >= active:
+            if error:
+                errors.add(error.lastgroup)
+            if gate:
+                gates.add(gate.lastgroup)
+        if activity and i >= len(clean) - 8:
+            busy.add(activity.lastgroup)
+        if (i >= len(clean) or error or gate or activity or not value
+                or re.match(r"(?:[›»❯>─]|\[.*\] │|上下文 |⏵|\? for shortcuts|\d+[smh]\b|\d+:\d+|Account\b)", value)
+                or re.search(r"\S+@\S+|(?:周配额|Context \d+%|esc to interrupt)", value)):
+            continue
+        progress.append(value)
+    digest = hashlib.sha256("\n".join(progress).encode()).hexdigest() if progress else None
+    return dict(screen_hash=digest, lines_examined=len(rows), error_signatures=sorted(errors),
+                human_gate_signatures=sorted(gates), busy_signatures=sorted(busy),
+                compose_state=compose["compose_state"], compose_reason=compose["reason"])
+
+
+def _checked(condition, code="TARGET_CHANGED"):
+    if not condition:
+        raise RosterError(code, "Inconsistent observation")
+
+
+def _foreground(info, pane):
+    processes = info["foreground_processes"]
+    pgid, shell = info["foreground_process_group_id"], info["shell_pid"]
+    _checked(info["pane_id"] == pane and isinstance(processes, list) and processes
+             and all(type(n) is int and n > 0 for n in (pgid, shell)), "PROCESS_UNKNOWN")
+    # Helpers can share the group with the CLI. Never select a helper by list order.
+    leaders = [p for p in processes if p["pid"] == pgid]
+    _checked(len(leaders) == 1, "PROCESS_UNKNOWN")
+    hint = infer_process_kind({"foreground_processes": leaders})
+    kind = hint["inferred_kind"]
+    if hint["is_shell_only"] and pgid == shell and len(processes) == 1:
+        kind = "shell"
+    return dict(foreground_kind=kind if kind in ("codex", "claude", "agy", "shell") else "other",
+                pid=pgid, foreground_process_group_id=pgid, shell_pid=shell)
+
+
+def _live_identity(report, before, after, agents):
+    target = report["target"]
+    pane, terminal = target["pane_id"], before["terminal_id"]
+    _checked(isinstance(terminal, str) and re.fullmatch(r"[\w.-]+", terminal))
+    for p in (before, after):
+        _checked(p["pane_id"] == pane and p["terminal_id"] == terminal and p["scroll"]["offset_from_bottom"] == 0)
+    _checked(all(before.get(k) == after.get(k) for k in ("agent_session", "agent_status", "agent")))
+    _checked(isinstance(agents, list))
+    matches = [a for a in agents if a["pane_id"] == pane]
+    _checked(len(matches) <= 1)
+    agent = matches[0] if matches else {}
+    status = before.get("agent_status", "unknown")
+    _checked(status in ("idle", "working", "done", "blocked", "unknown"))
+    if agent:
+        _checked(agent["terminal_id"] == terminal and agent["agent_status"] == status)
+    report.update(registered_in_agent_list=bool(agent), agent_status=status)
+    target["terminal_id"] = terminal
+    for key, source in (("revision", after), ("state_change_seq", agent)):
+        if type(source.get(key)) is int:
+            report[key] = source[key]
+    kind = report["process"]["foreground_kind"]
+    native = before.get("agent_session") or agent.get("agent_session") or {}
+    if kind == "shell":
+        _checked(not agent and status == "unknown" and not before.get("agent"))
+        return
+    _checked(kind in ("codex", "claude", "agy") and native.get("kind") == "id"
+             and isinstance(native.get("value"), str) and re.fullmatch(r"[\w.:-]+", native["value"]),
+             "IDENTITY_UNCONFIRMED")
+    for source in (before, agent):
+        session = source.get("agent_session") or native
+        _checked(session.get("kind") == "id" and session.get("value") == native["value"]
+                 and session.get("agent", kind) == kind and source.get("agent", kind) == kind)
+    target["native_session_id"] = native["value"]
+
+
+def _previous_observation(path, report):
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError
+            raw = f.read(16385)
+        if len(raw) > 16384:
+            raise ValueError
+        previous = json.loads(raw)
+        if (previous["schema"] != LIVENESS_SCHEMA or previous["state"] not in (*LIVE_ACTIONS, "UNKNOWN")
+                or previous["read_only"] is not True or previous["input_sent"] is not False
+                or previous["target"] != report["target"] or previous["process"] != report["process"]
+                or previous["registered_in_agent_list"] != report["registered_in_agent_list"]
+                or _instant(previous["observed_at"]) >= _instant(report["observed_at"])):
+            raise ValueError
+        return previous
+    except (OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
+        raise RosterError("INVALID_BASELINE", "Cannot compare observations") from exc
+
+
+def _diagnose(report, previous, threshold):
+    """Order terminal evidence before progress. No state here authorizes input."""
+    status = report["agent_status"]
+    artifact = report["artifact_status"]
+    if report["process"]["foreground_kind"] == "shell":
+        return "DEAD_SHELL_ONLY"
+    if report["human_gate_signatures"] or status == "blocked" and not report["error_signatures"]:
+        return "NEEDS_HUMAN_GATE"
+    if report["error_signatures"]:
+        return "API_RETRY_OR_ABORTED"
+    if previous and (previous["state"] in ("NEEDS_HUMAN_GATE", "API_RETRY_OR_ABORTED", "DEAD_SHELL_ONLY")
+                     or "PRIOR_STOP" in previous["errors"]):
+        report["errors"].append("PRIOR_STOP")
+        return "UNKNOWN"
+    if artifact["fresh"] is True:
+        return "ARTIFACT_READY_NOTICE_MISSING"
+    if artifact["kind"] in ("invalid", "unavailable"):
+        return "UNKNOWN"
+    if status == "idle" and report["registered_in_agent_list"] and not report["busy_signatures"]:
+        if report["compose_state"] == "empty" and artifact["kind"] != "candidate":
+            return "SILENT_IDLE_OR_RECOVERABLE"
+    if status != "working" or not report["screen_hash"]:
+        return "UNKNOWN"
+    progress = report["progress"]
+    if not previous or previous["agent_status"] != "working":
+        progress.update(last_progress_at=report["observed_at"], evidence="first_observation", elapsed_s=0)
+        return "HEALTHY_WORKING"
+    _checked(previous["state"] in ("HEALTHY_WORKING", "STALE_WORKING_SUSPECT")
+             and re.fullmatch(r"[0-9a-f]{64}", previous["screen_hash"] or ""), "INVALID_BASELINE")
+    old = previous["artifact_status"]
+    requested = artifact["kind"] != "not_requested"
+    _checked(requested == (old["kind"] != "not_requested"), "INVALID_BASELINE")
+    changed = report["screen_hash"] != previous["screen_hash"]
+    file_changed = any(artifact[k] != old[k] for k in ("bytes", "mtime_ns")) if requested else None
+    last = previous["progress"]["last_progress_at"]
+    _checked(_instant(last) <= _instant(previous["observed_at"]), "INVALID_BASELINE")
+    if changed or file_changed:
+        last = report["observed_at"]
+    elapsed = int((_instant(report["observed_at"]) - _instant(last)).total_seconds())
+    progress.update(comparable=True, elapsed_s=elapsed, screen_changed=changed, artifact_changed=file_changed,
+                    last_progress_at=last, evidence="progress" if changed or file_changed else "unchanged")
+    return "STALE_WORKING_SUSPECT" if elapsed >= threshold else "HEALTHY_WORKING"
+
+
+def collect_liveness(session, pane, *, artifact=None, task_started_at=None, baseline=None,
+                     stale_after_seconds=180, runner=None, now=None, herdr_bin=None):
+    """One bounded read-only probe, with no controller state or automatic follow-up."""
+    deadline = time.monotonic() + 8
+    run = runner or _read_liveness_command
+    prefix = [herdr_bin or resolve_herdr_bin(), "--session", session]
+
+    def read(*args, screen=False):
+        limit = 128 * 1024 if screen else 1024 * 1024
+        raw = run(prefix + list(args), deadline=deadline, limit=limit)
+        _checked(len(raw) <= limit, "LIMIT_EXCEEDED")
+        _checked(time.monotonic() < deadline, "TIMEOUT")
+        text = raw.decode("utf-8")
+        return text if screen else json.loads(text)
+
+    target = dict(session=session, pane_id=pane, socket=None, terminal_id=None, native_session_id=None)
+    started = _instant(task_started_at) if task_started_at else None
+    observed = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    report = dict(schema=LIVENESS_SCHEMA, observed_at=observed, target=target,
+                  registered_in_agent_list=None, agent_status="unknown", revision=None, state_change_seq=None,
+                  process=dict(foreground_kind="unknown", pid=None, foreground_process_group_id=None, shell_pid=None),
+                  screen_source="visible", lines_examined=0, screen_hash=None, error_signatures=[],
+                  human_gate_signatures=[], busy_signatures=[], artifact_status=_artifact_facts(artifact, started),
+                  compose_state="unknown", compose_reason="SOURCE_UNAVAILABLE",
+                  progress=dict(comparable=False, elapsed_s=None, screen_changed=None, artifact_changed=None,
+                                last_progress_at=None, evidence="insufficient"),
+                  state="UNKNOWN", recommended_action="confirm_target", read_only=True, input_sent=False,
+                  atomic_send_protection=False, errors=[])
+    try:
+        status = read("status", "--json")
+        client, server = status["client"], status["server"]
+        _checked(client["session"] == session == server["session"] and server["running"] is True
+                 and server["status"] == "running" and server["compatible"] is True
+                 and server["endpoint_compatible"] is True and type(client["protocol"]) is int
+                 and client["protocol"] == server["protocol"] and os.path.isabs(server["socket"]))
+        target["socket"] = server["socket"]
+        before = read("pane", "get", pane)["result"]["pane"]
+        _checked(before["pane_id"] == pane and before["scroll"]["offset_from_bottom"] == 0)
+        agents = read("agent", "list")["result"]["agents"]
+        info = read("pane", "process-info", "--pane", pane)["result"]["process_info"]
+        report["process"] = _foreground(info, pane)
+        text = read("pane", "read", pane, "--source", "visible", "--ansi", "--raw", "--lines", "30", screen=True)
+        after = read("pane", "get", pane)["result"]["pane"]
+        _live_identity(report, before, after, agents)
+        report.update(_live_frame(text))
+        previous = _previous_observation(baseline, report) if baseline else None
+        state = _diagnose(report, previous, stale_after_seconds)
+        report.update(state=state, recommended_action=LIVE_ACTIONS.get(state, "reconcile_or_stop"))
+    except RosterError as exc:
+        report["errors"].append(exc.code)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        report["errors"].append("TIMEOUT")
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError, OverflowError):
+        report["errors"].append("SOURCE_UNAVAILABLE")
+    return report
+
+
+def _liveness_cli(parser, args):
+    if (not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", args.session)
+            or not re.fullmatch(r"w[A-Za-z0-9]+:p[A-Za-z0-9]+", args.pane)
+            or args.stale_after_seconds < 180
+            or any(path and not path.is_absolute() for path in (args.artifact, args.baseline))):
+        parser.error("Expected exact identifiers, absolute paths and a threshold of at least 180 seconds")
+    if args.task_started_at is not None:
+        try:
+            _instant(args.task_started_at)
+        except ValueError:
+            parser.error("Expected RFC3339 task start")
+        if not args.artifact:
+            parser.error("--task-started-at requires --artifact")
+    result = collect_liveness(args.session, args.pane, artifact=args.artifact, task_started_at=args.task_started_at,
+                              baseline=args.baseline, stale_after_seconds=args.stale_after_seconds)
+    print(json.dumps(result, ensure_ascii=False))
+    return 3 if result["state"] == "UNKNOWN" else 0
+
+
 def collect_session_snapshot(
     session: str, *, herdr_bin: str | None = None, runner=subprocess.run
 ) -> dict[str, Any]:
@@ -944,6 +1292,15 @@ def main(argv: list[str] | None = None) -> int:
     p_draft.add_argument("--session", required=True, help="Exact Herdr session; no implicit default")
     p_draft.add_argument("--pane", required=True, help="Exact pane_id such as w1:pC")
 
+    p_live = sub.add_parser("liveness", help="Diagnose a single pane without sending or waiting", allow_abbrev=False)
+    p_live.add_argument("--session", required=True)
+    p_live.add_argument("--pane", required=True)
+    p_live.add_argument("--json", action="store_true", help="JSON is always emitted")
+    p_live.add_argument("--artifact", type=Path)
+    p_live.add_argument("--task-started-at", metavar="RFC3339")
+    p_live.add_argument("--baseline", type=Path)
+    p_live.add_argument("--stale-after-seconds", type=int, default=180)
+
     p_audit = sub.add_parser("audit", help="Check workspace, tab, spatial pane and agent labels")
     p_audit.add_argument("--session", help="Herdr session (defaults to the caller session)")
 
@@ -961,6 +1318,8 @@ def main(argv: list[str] | None = None) -> int:
     p_apply.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command == "liveness":
+        return _liveness_cli(p_live, args)
     try:
         if args.command == "caller-env":
             info = detect_herdr_caller_env()
