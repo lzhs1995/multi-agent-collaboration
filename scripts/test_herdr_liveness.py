@@ -43,6 +43,7 @@ class Snapshot:
 
     def __init__(self, status="working", screen=BODY + "\n" + FRAME, *, registered=True, kind="claude"):
         self.calls, self.deadlines = [], []
+        self.session = SESSION
         self.server = dict(status="running", running=True, socket="/mock/herdr.sock", session=SESSION,
                            protocol=22, compatible=True, endpoint_compatible=True)
         self.pane = dict(pane_id=PANE, terminal_id="term_sample", revision=22, agent=kind,
@@ -59,7 +60,7 @@ class Snapshot:
 
     def __call__(self, argv, *, deadline, limit):
         op = tuple(argv[3:])
-        if list(argv[:3]) != [BINARY, "--session", SESSION] or op not in (STATUS, GET, AGENTS, PROCS, READ):
+        if list(argv[:3]) != [BINARY, "--session", self.session] or op not in (STATUS, GET, AGENTS, PROCS, READ):
             raise AssertionError(f"Unexpected command {argv}")
         if not 0 < limit <= (128 * 1024 if op == READ else 1024 * 1024):
             raise AssertionError(f"Invalid byte limit {limit}")
@@ -90,7 +91,7 @@ class HerdrLivenessTests(unittest.TestCase):
         self.started = "2026-01-02T11:59:59Z"
 
     def observe(self, snapshot, expected, seconds=0, **kwargs):
-        report = roster.collect_liveness(SESSION, PANE, runner=snapshot, herdr_bin=BINARY,
+        report = roster.collect_liveness(snapshot.session, PANE, runner=snapshot, herdr_bin=BINARY,
                                          now=NOW + timedelta(seconds=seconds), **kwargs)
         self.assertEqual("herdr-roster-liveness-v1", report["schema"])
         required = ("observed_at target registered_in_agent_list agent_status process revision state_change_seq "
@@ -130,6 +131,71 @@ class HerdrLivenessTests(unittest.TestCase):
         self.assertEqual("visible", result["screen_source"])
         self.assertEqual("sample-id", result["target"]["native_session_id"])
         self.assertEqual("not_requested", result["artifact_status"]["kind"])
+
+    def test_only_default_accepts_null_wire_session(self):
+        for requested, client, server, valid in (
+                ("default", None, None, True), ("default", "default", None, True),
+                ("default", None, "other", False), (SESSION, None, None, False),
+                (SESSION, SESSION, None, False)):
+            with self.subTest(requested=requested, client=client, server=server):
+                snap = Snapshot()
+                snap.session = requested
+                snap.override[STATUS] = json.dumps({
+                    "client": dict(session=client, protocol=22),
+                    "server": dict(snap.server, session=server),
+                }).encode()
+                result = self.observe(snap, "HEALTHY_WORKING" if valid else "UNKNOWN")
+                self.assertEqual(requested, result["target"]["session"])
+                self.assertEqual([] if valid else ["TARGET_CHANGED"], result["errors"])
+
+    def test_absent_native_session_allows_diagnosis_only(self):
+        for kind in ("agy", "codex", "claude"):
+            for status, line, expected in (("working", BODY, "HEALTHY_WORKING"),
+                                           ("idle", BODY, "UNKNOWN"),
+                                           ("working", RETRY, "API_RETRY_OR_ABORTED")):
+                with self.subTest(kind=kind, status=status, line=line):
+                    snap = Snapshot(status, line + "\n" + FRAME, kind=kind)
+                    del snap.pane["agent_session"], snap.agents[0]["agent_session"]
+                    result = self.observe(snap, expected)
+                    self.assertIsNone(result["target"]["native_session_id"])
+                    self.assertEqual([], result["errors"])
+            conflict = Snapshot(kind=kind)
+            del conflict.pane["agent_session"], conflict.agents[0]["agent_session"]
+            conflict.agents[0]["agent"] = "other"
+            self.observe(conflict, "UNKNOWN")
+        for invalid in ({}, {"kind": "name", "value": "sample-id"}, {"kind": "id", "value": "other"}):
+            snap = Snapshot()
+            snap.agents[0]["agent_session"] = invalid
+            self.observe(snap, "UNKNOWN")
+
+    def test_claude_model_menu_with_selection_marker_is_a_human_gate(self):
+        footer = "  Enter to set as default · s to use this session only · Esc to cancel"
+        choices = ["  ❯ 1. current", *["  another option"] * 8, footer]
+        for rows in (["  Select model", *choices], choices, ["Select model"]):
+            stream = io.StringIO()
+            snap = Snapshot("idle", "\n".join(rows))
+            with patch.object(roster, "resolve_herdr_bin", return_value=BINARY), \
+                    patch.object(roster, "_read_liveness_command", snap), contextlib.redirect_stdout(stream):
+                rc = roster.main(["liveness", "--session", SESSION, "--pane", PANE, "--json"])
+            result = json.loads(stream.getvalue())
+            self.assertEqual((0, "NEEDS_HUMAN_GATE"), (rc, result["state"]))
+            self.assertTrue(result["human_gate_signatures"])
+            self.assertFalse(result["input_sent"])
+        for history in ("Select model\n✓ Completed", "Notes about Select model", footer + "\n✓ Completed"):
+            self.observe(Snapshot("idle", history + "\n" + FRAME), "SILENT_IDLE_OR_RECOVERABLE")
+        quoted = self.observe(Snapshot("idle", "> Select model\n" + FRAME), "UNKNOWN")
+        self.assertFalse(quoted["human_gate_signatures"])
+        self.observe(Snapshot("idle", FRAME.replace("❯ ", "❯ Select model\n" + footer)), "UNKNOWN")
+
+    def test_scrolled_viewport_has_a_distinct_reason_before_and_after_read(self):
+        for after in (False, True):
+            snap = Snapshot()
+            snap.after = deepcopy(snap.pane)
+            target = snap.after if after else snap.pane
+            target["scroll"]["offset_from_bottom"] = 1744
+            result = self.observe(snap, "UNKNOWN")
+            self.assertEqual(["VIEWPORT_SCROLLED"], result["errors"])
+            self.assertEqual(int(after), snap.calls.count(READ))
 
     def test_error_priority_over_working_idle_and_new_artifact(self):
         self.artifact.write_text("private-screen", encoding="utf-8")

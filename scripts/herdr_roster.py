@@ -525,7 +525,9 @@ LIVE_GATES = re.compile(
     r"(?P<LOGIN>Signing in\b|Login required\b|Sign in to\b)|"
     r"(?P<TRUST>Trust this (?:repository|folder)\?|Hooks need review\b|Do you trust\b)|"
     r"(?P<APPROVAL>Allow command\?|Do you want to (?:proceed|allow)|Approval required\b|"
-    r"Permission required\b|Select a model\b|Choose an option\b|\d+[.)] (?:Yes|No|Allow|Continue)\b)", re.I)
+    r"Permission required\b|Select (?:a )?model\s*$|Choose an option\b|\d+[.)] (?:Yes|No|Allow|Continue)\b)", re.I)
+MODEL_MENU_FOOTER = re.compile(
+    r"Enter to set as default\s*·\s*s to use this session only\s*·\s*Esc to cancel", re.I)
 LIVE_BUSY = re.compile(
     r"(?P<AGY_CANCEL>esc to cancel\b)|(?P<INTERRUPT>esc to interrupt\b)|"
     r"(?P<RUNNING>(?:\d+/\d+ steps · )?Running(?: command| \()|◐ |Working\b|Thinking\b|"
@@ -630,6 +632,11 @@ def _live_frame(text):
     while active > 0 and re.match(r"^(?:[·…] |(?:attempt|ttempt|tempt|empt|mpt|pt|t) \d+/\d+|retry the |in \d+s|\d+/\d+$|to retry|\(https?://)", clean[active], re.I):
         active -= 1
     errors, gates, busy, progress = set(), set(), set(), []
+    # A selection arrow can look like a prompt and truncate the body. Check
+    # only the live footer outside the composer, even if the title scrolled off.
+    tail = next((row.strip() for row in reversed(footer if frames else rows) if row.strip()), "")
+    if MODEL_MENU_FOOTER.fullmatch(tail):
+        gates.add("MODEL_MENU")
     for i, line in enumerate(clean + footer):
         # Only the active tail and footer may assert a local failure. A peer's
         # status quoted in a completed reply is not a local diagnostic.
@@ -679,7 +686,8 @@ def _live_identity(report, before, after, agents):
     pane, terminal = target["pane_id"], before["terminal_id"]
     _checked(isinstance(terminal, str) and re.fullmatch(r"[\w.-]+", terminal))
     for p in (before, after):
-        _checked(p["pane_id"] == pane and p["terminal_id"] == terminal and p["scroll"]["offset_from_bottom"] == 0)
+        _checked(p["pane_id"] == pane and p["terminal_id"] == terminal)
+        _checked(p["scroll"]["offset_from_bottom"] == 0, "VIEWPORT_SCROLLED")
     _checked(all(before.get(k) == after.get(k) for k in ("agent_session", "agent_status", "agent")))
     _checked(isinstance(agents, list))
     matches = [a for a in agents if a["pane_id"] == pane]
@@ -695,18 +703,22 @@ def _live_identity(report, before, after, agents):
         if type(source.get(key)) is int:
             report[key] = source[key]
     kind = report["process"]["foreground_kind"]
-    native = before.get("agent_session") or agent.get("agent_session") or {}
     if kind == "shell":
         _checked(not agent and status == "unknown" and not before.get("agent"))
         return
-    _checked(kind in ("codex", "claude", "agy") and native.get("kind") == "id"
-             and isinstance(native.get("value"), str) and re.fullmatch(r"[\w.:-]+", native["value"]),
-             "IDENTITY_UNCONFIRMED")
+    _checked(kind in ("codex", "claude", "agy"), "IDENTITY_UNCONFIRMED")
+    # Some CLIs omit native IDs. Keep process diagnostics available without
+    # inferring an ID from a name or treating missing evidence as a match.
     for source in (before, agent):
-        session = source.get("agent_session") or native
-        _checked(session.get("kind") == "id" and session.get("value") == native["value"]
-                 and session.get("agent", kind) == kind and source.get("agent", kind) == kind)
-    target["native_session_id"] = native["value"]
+        _checked(source.get("agent", kind) == kind)
+        if "agent_session" not in source:
+            continue
+        native = source["agent_session"]
+        _checked(isinstance(native, dict) and native.get("kind") == "id"
+                 and isinstance(native.get("value"), str) and re.fullmatch(r"[\w.:-]+", native["value"]),
+                 "IDENTITY_UNCONFIRMED")
+        _checked(native.get("agent", kind) == kind and target["native_session_id"] in (None, native["value"]))
+        target["native_session_id"] = native["value"]
 
 
 def _previous_observation(path, report):
@@ -747,7 +759,8 @@ def _diagnose(report, previous, threshold):
         return "ARTIFACT_READY_NOTICE_MISSING"
     if artifact["kind"] in ("invalid", "unavailable"):
         return "UNKNOWN"
-    if status == "idle" and report["registered_in_agent_list"] and not report["busy_signatures"]:
+    if (status == "idle" and report["registered_in_agent_list"] and report["target"]["native_session_id"]
+            and not report["busy_signatures"]):
         if report["compose_state"] == "empty" and artifact["kind"] != "candidate":
             return "SILENT_IDLE_OR_RECOVERABLE"
     if status != "working" or not report["screen_hash"]:
@@ -804,13 +817,15 @@ def collect_liveness(session, pane, *, artifact=None, task_started_at=None, base
     try:
         status = read("status", "--json")
         client, server = status["client"], status["server"]
-        _checked(client["session"] == session == server["session"] and server["running"] is True
+        accepted = ("default", None) if session == "default" else (session,)
+        _checked(client["session"] in accepted and server["session"] in accepted and server["running"] is True
                  and server["status"] == "running" and server["compatible"] is True
                  and server["endpoint_compatible"] is True and type(client["protocol"]) is int
                  and client["protocol"] == server["protocol"] and os.path.isabs(server["socket"]))
         target["socket"] = server["socket"]
         before = read("pane", "get", pane)["result"]["pane"]
-        _checked(before["pane_id"] == pane and before["scroll"]["offset_from_bottom"] == 0)
+        _checked(before["pane_id"] == pane)
+        _checked(before["scroll"]["offset_from_bottom"] == 0, "VIEWPORT_SCROLLED")
         agents = read("agent", "list")["result"]["agents"]
         info = read("pane", "process-info", "--pane", pane)["result"]["process_info"]
         report["process"] = _foreground(info, pane)
