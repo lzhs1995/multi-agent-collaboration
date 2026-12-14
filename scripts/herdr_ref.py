@@ -23,6 +23,10 @@ import sys
 from typing import Any, Callable, Sequence
 
 sys.dont_write_bytecode = True
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from herdr_endpoint import Endpoint, EndpointError, current_session, resolve_endpoint
 
 HERDR_DEFAULT_BIN = "/opt/homebrew/bin/herdr"
 LABEL_RE = re.compile(r"^\[(?P<tab>T\d+)·(?P<pos>[A-Za-z0-9]{1,8})\|(?P<code>p[0-9A-Za-z]+)\]")
@@ -78,24 +82,6 @@ def resolve_herdr_bin(environ: dict[str, str] | None = None) -> str:
     return "herdr"
 
 
-def current_session(explicit: str | None = None, environ: dict[str, str] | None = None) -> str:
-    """Resolve session name from --session, HERDR_SESSION, or HERDR_SOCKET_PATH (including default)."""
-    env = os.environ if environ is None else environ
-    if explicit:
-        return explicit
-    if env.get("HERDR_SESSION"):
-        return str(env["HERDR_SESSION"])
-    sock_raw = str(env.get("HERDR_SOCKET_PATH") or "").strip()
-    if sock_raw:
-        sock = Path(sock_raw)
-        if sock.name == "herdr.sock":
-            if sock.parent.parent.name == "sessions":
-                return sock.parent.name
-            if sock.parent.name == "herdr":
-                return "default"
-    return ""
-
-
 def list_running_sessions(*, herdr_bin: str | None = None, runner: Callable[..., Any] = subprocess.run) -> list[str]:
     """Return all currently running Herdr session names via `herdr session list`."""
     binary = herdr_bin or resolve_herdr_bin()
@@ -146,16 +132,34 @@ def _fallback_label(p: dict[str, Any]) -> str:
     return f"({agent} · {p.get('pane_id', 'pane')})"
 
 
-def collect_panes(session: str, *, herdr_bin: str | None = None, runner: Callable[..., Any] = subprocess.run) -> list[PaneRef]:
+def _resolve(session, binary, runner) -> Endpoint:
+    try:
+        return resolve_endpoint(session, runner=None if runner is subprocess.run else runner, herdr_bin=binary)
+    except EndpointError as exc:
+        raise RefError("HERDR_UNAVAILABLE", f"Endpoint check failed ({exc.code})") from exc
+
+
+def _call(endpoint: Endpoint, runner, *args):
+    try:
+        endpoint.verify()
+        proc = runner([*endpoint.prefix, *args], env=endpoint.env, capture_output=True,
+                      text=True, timeout=10, check=False)
+        endpoint.verify()
+        return proc
+    except (EndpointError, OSError, subprocess.SubprocessError) as exc:
+        raise RefError("HERDR_UNAVAILABLE", f"Herdr call failed ({exc})") from exc
+
+
+def collect_panes(session: str, *, herdr_bin: str | None = None, runner: Callable[..., Any] = subprocess.run,
+                  endpoint: Endpoint | None = None) -> list[PaneRef]:
     """Join `pane list`, `agent list` and `tab list` into PaneRef rows (read-only socket calls)."""
-    binary = herdr_bin or resolve_herdr_bin()
+    endpoint = endpoint or _resolve(session, herdr_bin or resolve_herdr_bin(), runner)
+    if session and session != endpoint.session:
+        raise RefError("SESSION_MISMATCH", "The selected endpoint belongs to another session")
 
     def call(*args: str) -> dict[str, Any]:
-        argv = [binary, *(["--session", session] if session else []), *args]
-        try:
-            proc = runner(argv, capture_output=True, text=True, timeout=10, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise RefError("HERDR_UNAVAILABLE", f"{' '.join(argv)}: {exc}") from exc
+        argv = [*endpoint.prefix, *args]
+        proc = _call(endpoint, runner, *args)
         if proc.returncode != 0:
             raise RefError("HERDR_UNAVAILABLE", f"{' '.join(argv)} exited {proc.returncode}: {(proc.stderr or '')[:300]}")
         try:
@@ -174,7 +178,7 @@ def collect_panes(session: str, *, herdr_bin: str | None = None, runner: Callabl
         display_label = _fallback_label(p)
         rows.append(
             PaneRef(
-                session=session or "default",
+                session=endpoint.session,
                 tab_id=str(p.get("tab_id") or ""),
                 pane_id=pane_id,
                 code=m.group("code") if m else pane_id.split(":")[-1],
@@ -482,31 +486,15 @@ def _emit(text: str, args: argparse.Namespace) -> None:
         print("herdr-ref: pbcopy unavailable; text printed only", file=sys.stderr)
 
 
-def cmd_copy(args: argparse.Namespace, rows: list[PaneRef], *, session: str = "") -> int:
+def cmd_copy(args: argparse.Namespace, rows: list[PaneRef], *, endpoint: Endpoint, runner) -> int:
     pane = args.pane or os.environ.get("HERDR_ACTIVE_PANE_ID") or os.environ.get("HERDR_PANE_ID") or ""
     if not pane:
         raise RefError("PANE_REQUIRED", "copy needs --pane or HERDR_ACTIVE_PANE_ID (set by a [[keys.command]] binding)")
     ref = _one(pane, [r for r in rows if r.pane_id == pane], pane)
     _emit(ref.line(), args)
     if args.notify:
-        eff_sess = session or ref.session
-        subprocess.run(
-            [
-                resolve_herdr_bin(),
-                *(["--session", eff_sess] if eff_sess else []),
-                "notification",
-                "show",
-                f"已复制 @{ref.code} ({ref.session})",
-                "--body",
-                ref.label or ref.pane_id,
-                "--position",
-                "bottom-right",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        _call(endpoint, runner, "notification", "show", f"已复制 @{ref.code} ({ref.session})",
+              "--body", ref.label or ref.pane_id, "--position", "bottom-right")
     return 0
 
 
@@ -602,7 +590,13 @@ def cmd_reload_all(args: argparse.Namespace, *, runner: Callable[..., Any] = sub
     results: list[dict[str, Any]] = []
     failed = 0
     for s in sessions:
-        proc = runner([binary, "--session", s, "server", "reload-config"], capture_output=True, text=True, timeout=10, check=False)
+        try:
+            endpoint = _resolve(s, binary, runner)
+            proc = _call(endpoint, runner, "server", "reload-config")
+        except RefError as exc:
+            failed += 1
+            results.append({"session": s, "applied": False, "diagnostics": [exc.message], "returncode": 2})
+            continue
         ok = False
         diag: list[Any] = []
         if proc.returncode == 0:
@@ -667,10 +661,11 @@ def main(argv: Sequence[str] | None = None, *, runner: Callable[..., Any] = subp
     try:
         if args.command == "reload-all":
             return cmd_reload_all(args, runner=runner)
-        session = current_session(args.session)
-        rows = collect_panes(session, runner=runner)
+        endpoint = _resolve(args.session, resolve_herdr_bin(), runner)
+        session = endpoint.session
+        rows = collect_panes(session, runner=runner, endpoint=endpoint)
         if args.command == "copy":
-            return cmd_copy(args, rows, session=session)
+            return cmd_copy(args, rows, endpoint=endpoint, runner=runner)
         if args.command == "pick":
             return cmd_pick(args, rows, session=session, runner=runner)
         return cmd_resolve(args, rows, session=session, runner=runner)

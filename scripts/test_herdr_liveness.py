@@ -44,7 +44,7 @@ class Snapshot:
     def __init__(self, status="working", screen=BODY + "\n" + FRAME, *, registered=True, kind="claude"):
         self.calls, self.deadlines = [], []
         self.session = SESSION
-        self.server = dict(status="running", running=True, socket="/mock/herdr.sock", session=SESSION,
+        self.server = dict(status="running", running=True, socket=f"/mock/herdr/sessions/{SESSION}/herdr.sock", session=SESSION,
                            protocol=22, compatible=True, endpoint_compatible=True)
         self.pane = dict(pane_id=PANE, terminal_id="term_sample", revision=22, agent=kind,
                          agent_session=dict(agent=kind, kind="id", value="sample-id"),
@@ -58,7 +58,7 @@ class Snapshot:
         self.screen = screen
         self.override = {}
 
-    def __call__(self, argv, *, deadline, limit):
+    def __call__(self, argv, *, deadline, limit, env=None):
         op = tuple(argv[3:])
         if list(argv[:3]) != [BINARY, "--session", self.session] or op not in (STATUS, GET, AGENTS, PROCS, READ):
             raise AssertionError(f"Unexpected command {argv}")
@@ -83,6 +83,10 @@ class Snapshot:
 
 class HerdrLivenessTests(unittest.TestCase):
     def setUp(self):
+        for fixture in (patch.dict(os.environ, {"XDG_CONFIG_HOME": "/mock", "HERDR_SOCKET_PATH": ""}),
+                        patch("herdr_endpoint._socket_identity", return_value=(1, 2))):
+            fixture.start()
+            self.addCleanup(fixture.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -140,6 +144,8 @@ class HerdrLivenessTests(unittest.TestCase):
             with self.subTest(requested=requested, client=client, server=server):
                 snap = Snapshot()
                 snap.session = requested
+                if requested == "default":
+                    snap.server["socket"] = "/mock/herdr/herdr.sock"
                 snap.override[STATUS] = json.dumps({
                     "client": dict(session=client, protocol=22),
                     "server": dict(snap.server, session=server),

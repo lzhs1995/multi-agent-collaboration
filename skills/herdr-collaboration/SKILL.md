@@ -19,6 +19,50 @@ with `empty` (exit 0) may go once via
 `herdr --session "$session" agent prompt "$code" "$message"`. This check cannot
 prevent a concurrent edit. If the checks fail, leave a shared handoff.
 
+## Inspect a server and restore missing names
+
+Keep requests inside the same Herdr server even across workspaces. For another
+known Herdr server, select its exact `--session`. Use `cmux-agent` or a shared
+handoff for plain cmux terminals or teams without Herdr. Remote Windows Mplus
+jobs keep their existing remote receipts. Never type into a Herdr host surface.
+
+Run these read-only commands from the checkout or the selected release root.
+
+~~~sh
+python3 -IB scripts/herdr_roster.py doctor --session "$session" --json
+python3 -IB scripts/herdr_roster.py liveness --session "$session" --pane "$pane" --json
+python3 -IB scripts/herdr_roster.py reconcile --session "$session" --dry-run --json
+~~~
+
+`ROSTER_UNINITIALIZED` blocks blind dispatch of a new `[TASK:`. Exact read-only
+checks remain available. Doctor reports registration gaps, unknown processes,
+socket, protocol, server version, free disk bytes and swap. For spatial labels
+use audit. A shell, process hint or successful diagnostic grants no permission
+to send. The client pins an existing Unix socket and requires a matching server.
+A path of 104 bytes or more cannot fit the Darwin socket field with its NUL.
+Never shorten it by changing HOME, making a link or starting another session.
+
+Only the owner may record already approved names with
+`python3 -IB scripts/herdr_roster.py record-registry --session "$session" --pane "$pane"`.
+Repeat `--pane` for each named target. The default file is
+`~/.local/state/multi-agent-collaboration/herdr/roster-registry.json`
+(mode 0600 inside a private directory). Schema v1 records source, recording and
+verification times, stale flags, desired names, CLI, revision and pinned identity.
+Use display labels only. Keep prompts and credentials out of names. A record
+never proves that a target is still present.
+
+Preview is the default. Check the plan, then only in an owner-controlled
+exclusive naming window use `reconcile --session "$session" --apply --exclusive`.
+The flag acknowledges the window. Herdr has no atomic conditional rename.
+The tool rechecks the endpoint, pane, terminal, native session and absence of
+label conflicts at the same revision. Missing or ambiguous identity, stale data
+or insufficient space (under 20 GB after reserves and peak) stops writes.
+Only missing values can be restored. On partial failure inspect completed and
+unconfirmed actions and re-read live metadata before deciding how to proceed.
+No command above sends a prompt.
+
+## Existing collaboration contract
+
 For a new collaborative task, read the shared
 [contract](../../references/collaboration-contract-core.md),
 [modes & five scenarios](../../references/collaboration-modes.md),

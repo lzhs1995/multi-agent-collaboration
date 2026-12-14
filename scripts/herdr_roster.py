@@ -15,7 +15,6 @@ sys.dont_write_bytecode = True
 import argparse
 from datetime import datetime, timezone
 import hashlib
-import selectors
 import stat
 import time
 import json
@@ -25,6 +24,12 @@ import re
 import shlex
 import subprocess
 from typing import Any
+
+# The installed launcher uses Python isolated mode.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from herdr_endpoint import EndpointError, current_session, read_bounded, resolve_endpoint
 
 
 HERDR_DEFAULT_BIN = "/opt/homebrew/bin/herdr"
@@ -36,12 +41,15 @@ KNOWN_AGENT_BINS = {
     "ccc-codex-host": "codex",
     "codex-toolchain-launch": "codex",
     "claude": "claude",
+    "claude-code": "claude",
     "agy": "agy",
     "agy.real": "agy",
     "agy-us1": "agy",
     "agy-pro": "agy",
     "antigravity": "agy",
+    "antigravity-cli": "agy",
     "grok": "grok",
+    "grok-build": "grok",
 }
 PROFILE_JSON_RE = re.compile(r"/profiles/([A-Za-z0-9._-]+)\.json$")
 PROMPT_LINE_RE = re.compile(r"^\s*(?:❯|›)\s*(.*)$")
@@ -290,13 +298,25 @@ def check_pane_compose_draft(binary: str, session: str, pane: str, runner=subpro
     report = {"session": session, "pane_id": pane,
               **inspect_pane_compose_draft("")}
     try:
-        proc = runner([binary, "--session", session, "pane", "read", pane,
-                       "--source", "visible", "--raw"],
-                      capture_output=True, text=True, timeout=8, check=False)
-        if proc.returncode != 0:
-            report["reason"] = "PANE_READ_FAILED"
-            return report
-        report.update(inspect_pane_compose_draft(proc.stdout))
+        deadline = time.monotonic() + 8
+        endpoint = _endpoint(session, binary, runner, deadline)
+        if not re.fullmatch(r"w[A-Za-z0-9]+:p[A-Za-z0-9]+", pane):
+            raise ValueError("Expected an exact pane id")
+        argv = [*endpoint.prefix, "pane", "read", pane, "--source", "visible", "--raw"]
+        if runner is subprocess.run:
+            screen = read_bounded(argv, deadline=deadline, limit=128 * 1024, env=endpoint.env)
+        else:
+            proc = runner(argv, env=endpoint.env, capture_output=True, text=True,
+                          timeout=deadline - time.monotonic(), check=False)
+            if proc.returncode:
+                raise EndpointError("PANE_READ_FAILED")
+            screen = proc.stdout.encode()
+            if len(screen) > 128 * 1024 or time.monotonic() >= deadline:
+                raise EndpointError("PANE_READ_UNAVAILABLE")
+        endpoint.verify()
+        report.update(inspect_pane_compose_draft(screen.decode("utf-8")))
+    except EndpointError as exc:
+        report["reason"] = exc.code
     except (OSError, ValueError, subprocess.TimeoutExpired):
         report["reason"] = "PANE_READ_UNAVAILABLE"
     return report
@@ -462,47 +482,68 @@ def infer_process_kind(process_info: dict[str, Any] | None) -> dict[str, Any]:
         return {"inferred_kind": None, "is_shell_only": False, "summary": None, "launcher_hint": None}
 
     names: list[str] = []
-    inferred = None
-    launcher_hint = None
+    kinds: set[str] = set()
+    hints: set[str] = set()
+    shell_only = True
     for proc in procs:
         if not isinstance(proc, dict):
+            shell_only = False
             continue
-        argv = [str(tok) for tok in (proc.get("argv") or []) if isinstance(tok, str)]
-        candidates = [os.path.basename(str(proc.get("name") or "")),
-                      os.path.basename(str(proc.get("argv0") or (argv[0] if argv else "")))]
-        interpreter = any(re.fullmatch(r"python(?:[0-9.]+)?|node|bash|zsh|sh", name)
-                          for name in candidates)
-        if interpreter and len(argv) > 1 and not argv[1].startswith("-"):
-            candidates.append(os.path.basename(argv[1]))
-        for idx, tok in enumerate(argv):
-            m = PROFILE_JSON_RE.search(tok)
-            if m and launcher_hint is None:
-                launcher_hint = m.group(1)
-            if os.path.basename(tok) == "mg" and idx + 2 < len(argv) and (idx == 0 or (idx == 1 and interpreter)):
-                sub_cmd = argv[idx + 1]
-                station = argv[idx + 2]
-                if sub_cmd == "cc" and inferred is None:
-                    inferred = "claude"
-                    launcher_hint = launcher_hint or station
-                elif sub_cmd == "cx" and inferred is None:
-                    inferred = "codex"
-                    launcher_hint = launcher_hint or station
-        for cand in candidates:
-            if not cand:
-                continue
-            if cand not in names:
-                names.append(cand)
-            lower = cand.lower()
-            if lower in KNOWN_AGENT_BINS and inferred is None:
-                inferred = KNOWN_AGENT_BINS[lower]
+        argv = proc.get("argv")
+        if argv is None:
+            argv = []
+        if not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+            # Removing malformed tokens could turn an ordinary argument into a command.
+            shell_only = False
+            continue
+        name = os.path.basename(str(proc.get("name") or ""))
+        commands = [os.path.basename(value) for value in (proc.get("argv0"), *argv[:1])
+                    if isinstance(value, str) and value]
+        candidates = [name, *commands] if name else commands.copy()
+        command = commands[-1] if commands else name
+        args = argv[1:]
+        python = re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", command)
+        if python or command in ("node", "bun", "bash", "zsh", "sh", "fish"):
+            # Only skip flags known to take no value. Never parse eval or -c text.
+            index = 0
+            while python and index < len(args) and re.fullmatch(r"-[IBEsSu]+", args[index]):
+                index += 1
+            if index < len(args) and args[index] == "--":
+                index += 1
+            if index < len(args) and not args[index].startswith("-"):
+                command = os.path.basename(args[index])
+                candidates.append(command)
+                args = args[index + 1:]
+        if (not candidates or any(c not in SHELL_NAMES for c in candidates)
+                or any(arg not in ("-l", "-i", "-il", "-li", "--login") for arg in argv[1:])):
+            shell_only = False
+        for candidate in candidates:
+            if len(names) < 3 and candidate and candidate not in names:
+                names.append(candidate)
 
-    non_shells = [n for n in names if n not in SHELL_NAMES]
-    is_shell_only = bool(names) and not non_shells and inferred is None
+        # A complete executable name takes precedence over a truncated process name.
+        # Different positive identities are ambiguous even within one process.
+        observed = {KNOWN_AGENT_BINS[c.lower()] for c in (*commands, command) if c.lower() in KNOWN_AGENT_BINS}
+        if command == "mg" and args and args[0] in ("cc", "cx"):
+            observed.add("claude" if args[0] == "cc" else "codex")
+            if len(args) > 1 and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", args[1]):
+                hints.add(args[1])
+        if observed:
+            if name.lower() in KNOWN_AGENT_BINS:
+                observed.add(KNOWN_AGENT_BINS[name.lower()])
+            kinds.update(observed)
+            for flag, value in zip(args, args[1:]):
+                if flag == "--":
+                    break
+                if flag == "--settings" and (match := PROFILE_JSON_RE.search(value)):
+                    hints.add(match.group(1))
+
+    inferred = next(iter(kinds)) if len(kinds) == 1 else None
     return {
         "inferred_kind": inferred,
-        "is_shell_only": is_shell_only,
-        "summary": "+".join(names[:3]) if names else None,
-        "launcher_hint": launcher_hint,
+        "is_shell_only": shell_only and not kinds,
+        "summary": "+".join(names) if names else None,
+        "launcher_hint": next(iter(hints)) if inferred and len(hints) == 1 else None,
     }
 
 
@@ -534,36 +575,16 @@ LIVE_BUSY = re.compile(
     r"(?:\[\d{2}:\d{2}:\d{2}\] )?\d+[smh] timer running|\d+ task\(s\) · /tasks)", re.I)
 
 
-def _read_liveness_command(argv, *, deadline, limit):
-    """Bound the pipe while reading. All subprocesses share one monotonic deadline."""
-    def remaining():
-        seconds = deadline - time.monotonic()
-        if seconds <= 0:
-            raise subprocess.TimeoutExpired(argv, 8)
-        return seconds
+def _endpoint(session, binary, runner, deadline=None):
+    return resolve_endpoint(session, runner=None if runner is subprocess.run else runner,
+                            herdr_bin=binary, deadline=deadline)
 
-    remaining()
-    data = bytearray()
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, bufsize=0) as child:
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout, selectors.EVENT_READ)
-                while True:
-                    if not selector.select(remaining()):
-                        raise subprocess.TimeoutExpired(argv, 8)
-                    chunk = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise RosterError("LIMIT_EXCEEDED", "Response too large")
-            if child.wait(timeout=remaining()):
-                raise RosterError("SOURCE_UNAVAILABLE", "Herdr read failed")
-        finally:
-            if child.poll() is None:
-                child.kill()
-    return bytes(data)
+
+def _read_liveness_command(argv, *, deadline, limit, env=None):
+    try:
+        return read_bounded(argv, deadline=deadline, limit=limit, env=env)
+    except EndpointError as exc:
+        raise RosterError(exc.code, str(exc)) from exc
 
 
 def _instant(value):
@@ -798,11 +819,15 @@ def collect_liveness(session, pane, *, artifact=None, task_started_at=None, base
     """One bounded read-only probe, with no controller state or automatic follow-up."""
     deadline = time.monotonic() + 8
     run = runner or _read_liveness_command
-    prefix = [herdr_bin or resolve_herdr_bin(), "--session", session]
+    def status_call(argv, *, env, **kwargs):
+        raw = run(argv, deadline=deadline, limit=1024 * 1024, env=env)
+        return subprocess.CompletedProcess(argv, 0, raw)
 
     def read(*args, screen=False):
         limit = 128 * 1024 if screen else 1024 * 1024
-        raw = run(prefix + list(args), deadline=deadline, limit=limit)
+        endpoint.verify()
+        raw = run([*endpoint.prefix, *args], deadline=deadline, limit=limit, env=endpoint.env)
+        endpoint.verify()
         _checked(len(raw) <= limit, "LIMIT_EXCEEDED")
         _checked(time.monotonic() < deadline, "TIMEOUT")
         text = raw.decode("utf-8")
@@ -822,14 +847,9 @@ def collect_liveness(session, pane, *, artifact=None, task_started_at=None, base
                   state="UNKNOWN", recommended_action="confirm_target", read_only=True, input_sent=False,
                   atomic_send_protection=False, errors=[])
     try:
-        status = read("status", "--json")
-        client, server = status["client"], status["server"]
-        accepted = ("default", None) if session == "default" else (session,)
-        _checked(client["session"] in accepted and server["session"] in accepted and server["running"] is True
-                 and server["status"] == "running" and server["compatible"] is True
-                 and server["endpoint_compatible"] is True and type(client["protocol"]) is int
-                 and client["protocol"] == server["protocol"] and os.path.isabs(server["socket"]))
-        target["socket"] = server["socket"]
+        endpoint = resolve_endpoint(session, runner=status_call, deadline=deadline,
+                                    herdr_bin=herdr_bin or resolve_herdr_bin())
+        target["socket"] = endpoint.socket
         before = read("pane", "get", pane)["result"]["pane"]
         _checked(before["pane_id"] == pane)
         _checked(before["scroll"]["offset_from_bottom"] == 0, "VIEWPORT_SCROLLED")
@@ -843,6 +863,9 @@ def collect_liveness(session, pane, *, artifact=None, task_started_at=None, base
         previous = _previous_observation(baseline, report) if baseline else None
         state = _diagnose(report, previous, stale_after_seconds)
         report.update(state=state, recommended_action=LIVE_ACTIONS.get(state, "reconcile_or_stop"))
+    except EndpointError as exc:
+        report["errors"].append("TARGET_CHANGED" if exc.code in {
+            "SESSION_MISMATCH", "SERVER_CHANGED", "SERVER_INCOMPATIBLE"} else exc.code)
     except RosterError as exc:
         report["errors"].append(exc.code)
     except (subprocess.TimeoutExpired, TimeoutError):
@@ -872,13 +895,16 @@ def _liveness_cli(parser, args):
 
 
 def collect_session_snapshot(
-    session: str, *, herdr_bin: str | None = None, runner=subprocess.run
+    session: str, *, herdr_bin: str | None = None, runner=subprocess.run, endpoint=None
 ) -> dict[str, Any]:
-    binary = herdr_bin or resolve_herdr_bin()
-    prefix = [binary, "--session", session]
+    endpoint = endpoint or _endpoint(session, herdr_bin or resolve_herdr_bin(), runner)
+    if endpoint.session != session:
+        raise RosterError("SESSION_MISMATCH", "Snapshot session changed")
 
     def call_json(args: list[str]) -> dict[str, Any]:
-        proc = runner(prefix + args, capture_output=True, text=True, timeout=10, check=False)
+        endpoint.verify()
+        proc = runner(endpoint.prefix + args, env=endpoint.env, capture_output=True, text=True, timeout=10, check=False)
+        endpoint.verify()
         if proc.returncode != 0:
             raise RosterError(
                 "HERDR_CALL_FAILED",
@@ -888,11 +914,7 @@ def collect_session_snapshot(
             )
         return json.loads(proc.stdout)
 
-    status = call_json(["status", "--json"])
-    server = status.get("server") or {}
-    if not server.get("running") or server.get("status") != "running":
-        raise RosterError("SERVER_NOT_RUNNING", f"Session {session} is not running.")
-
+    server = endpoint.status["server"]
     workspaces_raw = []
     try:
         workspaces_raw = call_json(["workspace", "list"])["result"].get("workspaces") or []
@@ -1148,12 +1170,13 @@ def apply_roster_manifest(
     executed_commands: list[list[str]] = []
     session_reports = []
 
-    verified_actions: list[tuple[str, list[list[str]]]] = []
+    verified_actions = []
     for entry in sessions_spec:
         session = entry.get("session")
         if not isinstance(session, str) or not session:
             raise RosterError("INVALID_SESSION_NAME", "Session entry lacks a valid session name.")
-        snap = collect_session_snapshot(session, herdr_bin=binary, runner=runner)
+        endpoint = _endpoint(session, binary, runner)
+        snap = collect_session_snapshot(session, herdr_bin=binary, runner=runner, endpoint=endpoint)
         if entry.get("expect_socket") and os.path.normpath(entry["expect_socket"]) != os.path.normpath(
             snap["socket"] or ""
         ):
@@ -1242,7 +1265,7 @@ def apply_roster_manifest(
                     cmds.append([binary, "--session", session, "agent", "rename", pid, clean_code])
 
         planned_commands.extend(cmds)
-        verified_actions.append((session, cmds))
+        verified_actions.append((endpoint, cmds))
         session_reports.append(
             {
                 "session": session,
@@ -1252,13 +1275,15 @@ def apply_roster_manifest(
         )
 
     if not dry_run:
-        for session, cmds in verified_actions:
+        for endpoint, cmds in verified_actions:
             for argv in cmds:
-                proc = runner(argv, capture_output=True, text=True, timeout=10, check=False)
+                endpoint.verify()
+                proc = runner(argv, env=endpoint.env, capture_output=True, text=True, timeout=10, check=False)
+                endpoint.verify()
                 if proc.returncode != 0:
                     raise RosterError(
                         "RENAME_FAILED",
-                        f"Metadata rename command failed in {session}",
+                        f"Metadata rename command failed in {endpoint.session}",
                         argv=argv,
                         returncode=proc.returncode,
                         stderr=(proc.stderr or "")[:400],
@@ -1277,9 +1302,108 @@ def apply_roster_manifest(
     }
 
 
+def _host_capacity():
+    """Observe free bytes and swap. Never run cleanup or create a reservation."""
+    stats = {"available_bytes": None, "swap_total_bytes": None, "swap_used_bytes": None}
+    try:
+        space = os.statvfs("/System/Volumes/Data" if sys.platform == "darwin" else "/")
+        stats["available_bytes"] = space.f_bavail * space.f_frsize
+    except OSError:
+        pass
+    try:
+        if sys.platform == "darwin":
+            value = read_bounded(["/usr/sbin/sysctl", "-n", "vm.swapusage"],
+                                 deadline=time.monotonic() + 2, limit=4096).decode()
+            units = {suffix: 1024 ** i for i, suffix in enumerate(("", "K", "M", "G", "T"))}
+            for key in ("total", "used"):
+                match = re.search(rf"\b{key}\s*=\s*(\d+(?:\.\d+)?)\s*([KMGT]?)B?\b", value)
+                if match:
+                    stats[f"swap_{key}_bytes"] = int(float(match[1]) * units[match[2]])
+        elif sys.platform.startswith("linux"):
+            with open("/proc/meminfo", encoding="ascii") as stream:
+                memory = dict(re.findall(r"^(SwapTotal|SwapFree):\s+(\d+) kB", stream.read(16384), re.M))
+            total, free = int(memory["SwapTotal"]), int(memory["SwapFree"])
+            stats.update(swap_total_bytes=total * 1024, swap_used_bytes=(total - free) * 1024)
+    except (OSError, ValueError, KeyError, OverflowError, subprocess.SubprocessError, EndpointError):
+        pass
+    return stats
+
+
+def doctor(session, *, herdr_bin=None, runner=None):
+    """Read endpoint and registration metadata. No pane text or naming operations."""
+    report = dict(schema="herdr-roster-doctor-v1", session=session, read_only=True, input_sent=False,
+                  socket=None, protocol=None, server_version=None, roster_status="UNKNOWN",
+                  pane_count=None, unrecognized_panes=[], errors=[], **_host_capacity())
+    errors = report["errors"]
+    if report["available_bytes"] is None:
+        errors.append("DISK_UNAVAILABLE")
+    if report["swap_total_bytes"] is None or report["swap_used_bytes"] is None:
+        errors.append("SWAP_UNAVAILABLE")
+    deadline = time.monotonic() + 8
+
+    def query(*args):
+        endpoint.verify()
+        argv = [*endpoint.prefix, *args]
+        if runner is None:
+            raw = read_bounded(argv, deadline=deadline, limit=1024 * 1024, env=endpoint.env)
+        else:
+            proc = runner(argv, env=endpoint.env, timeout=deadline - time.monotonic(),
+                          capture_output=True, text=True, check=False)
+            _checked(proc.returncode == 0, "SOURCE_UNAVAILABLE")
+            raw = proc.stdout
+        endpoint.verify()
+        _checked(time.monotonic() < deadline, "TIMEOUT")
+        return json.loads(raw)["result"]
+
+    def indexed(kind):
+        rows = query(kind, "list")[kind + "s"]
+        _checked(isinstance(rows, list), "INVALID_LIST")
+        result = {}
+        for row in rows:
+            pid = row["pane_id"]
+            _checked(isinstance(pid, str) and re.fullmatch(r"w[A-Za-z0-9]+:p[A-Za-z0-9]+", pid), "INVALID_PANE")
+            _checked(pid not in result, "TARGET_NOT_UNIQUE")
+            result[pid] = row
+        return result
+
+    try:
+        endpoint = resolve_endpoint(session, runner=runner, deadline=deadline,
+                                    herdr_bin=herdr_bin or resolve_herdr_bin())
+        report.update(socket=endpoint.socket, protocol=endpoint.protocol, server_version=endpoint.version)
+        if not endpoint.version:
+            errors.append("SERVER_VERSION_UNKNOWN")
+        panes, agents = indexed("pane"), indexed("agent")
+        _checked(agents.keys() <= panes.keys(), "INCONSISTENT_SNAPSHOT")
+        report["pane_count"] = len(panes)
+        unnamed = False
+        for pid, pane in panes.items():
+            agent = agents.get(pid)
+            if agent is not None:
+                if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", agent.get("name") or ""):
+                    unnamed = True
+                continue
+            info = query("pane", "process-info", "--pane", pid)["process_info"]
+            _checked(info.get("pane_id") == pid, "TARGET_CHANGED")
+            observed = infer_process_kind(info)
+            if observed["is_shell_only"] and not pane.get("agent"):
+                continue
+            report["unrecognized_panes"].append(dict(
+                pane_id=pid, foreground_kind=observed["inferred_kind"] or "unknown",
+                reason="AGENT_UNRECOGNIZED_BY_HERDR" if observed["inferred_kind"] else "UNKNOWN_PROCESS"))
+        # This summary covers agent registrations only. Full spatial checks belong to audit.
+        report["roster_status"] = "ROSTER_UNINITIALIZED" if unnamed or report["unrecognized_panes"] else "OK"
+    except (EndpointError, RosterError) as exc:
+        errors.append(exc.code)
+    except subprocess.TimeoutExpired:
+        errors.append("TIMEOUT")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        errors.append("SOURCE_UNAVAILABLE")
+    return report
+
+
 def discover_live_sessions(herdr_bin: str | None = None, runner=subprocess.run) -> list[str]:
     found = []
-    base = Path.home() / ".config/herdr"
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "herdr"
     if (base / "herdr.sock").is_socket():
         found.append("default")
     sessions_dir = base / "sessions"
@@ -1290,9 +1414,11 @@ def discover_live_sessions(herdr_bin: str | None = None, runner=subprocess.run) 
     live = []
     binary = herdr_bin or resolve_herdr_bin()
     for name in found:
-        proc = runner([binary, "--session", name, "status"], capture_output=True, text=True, timeout=6, check=False)
-        if proc.returncode == 0 and "status: running" in proc.stdout:
-            live.append(name)
+        try:
+            _endpoint(name, binary, runner)
+        except EndpointError:
+            continue
+        live.append(name)
     return live
 
 
@@ -1323,6 +1449,23 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--baseline", type=Path)
     p_live.add_argument("--stale-after-seconds", type=int, default=180)
 
+    for command, help_text in (("doctor", "Inspect the existing server and host without reading screen text"),
+                               ("record-registry", "Record approved labels of named panes after identity checks"),
+                               ("reconcile", "Plan restoration of missing names, with no input to panes")):
+        tool = sub.add_parser(command, help=help_text, allow_abbrev=False)
+        tool.add_argument("--session", required=True)
+        tool.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+        if command != "doctor":
+            tool.add_argument("--registry", type=Path, help="Absolute registry path in a private directory")
+        if command == "record-registry":
+            tool.add_argument("--pane", action="append", required=True, help="Approved pane id, repeat as needed")
+        if command == "reconcile":
+            mode = tool.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true", help="Read-only preview (default)")
+            mode.add_argument("--apply", action="store_true", help="Restore missing values only")
+            tool.add_argument("--exclusive", action="store_true",
+                              help="Confirm you already control the naming window. Requires --apply")
+
     p_audit = sub.add_parser("audit", help="Check workspace, tab, spatial pane and agent labels")
     p_audit.add_argument("--session", help="Herdr session (defaults to the caller session)")
 
@@ -1343,6 +1486,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "liveness":
         return _liveness_cli(p_live, args)
     try:
+        if args.command == "doctor":
+            report = doctor(args.session)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False))
+            else:
+                for key, value in report.items():
+                    print(f"{key} = {json.dumps(value, ensure_ascii=False)}")
+            return 3 if report["errors"] else 0
+        if args.command in ("reconcile", "record-registry"):
+            from herdr_registry import reconcile, record_registry
+            if args.registry and not args.registry.is_absolute():
+                parser.error("--registry requires an absolute path")
+            options = dict(herdr_bin=resolve_herdr_bin(), registry_path=args.registry)
+            if args.command == "reconcile":
+                if args.exclusive and not args.apply:
+                    parser.error("--exclusive requires --apply")
+                result = reconcile(args.session, apply=args.apply, exclusive=args.exclusive, **options)
+            else:
+                result = record_registry(args.session, args.pane, **options)
+            print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+            return 0 if result["ok"] else 3
         if args.command == "caller-env":
             info = detect_herdr_caller_env()
             print(json.dumps(info, ensure_ascii=False, indent=2))
@@ -1352,7 +1516,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return compose_check_exit_code(report)
         if args.command in {"audit", "quick-set"}:
-            session = args.session or os.environ.get("HERDR_SESSION") or "default"
+            session = current_session(args.session) or "default"
             snap = collect_session_snapshot(session)
             if args.command == "audit":
                 report = audit_snapshot(snap)
@@ -1368,7 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.session:
                 names = [args.session]
             else:
-                names = [os.environ.get("HERDR_SESSION") or "default"]
+                names = [current_session() or "default"]
             snaps = [collect_session_snapshot(n) for n in names]
             if args.format == "json":
                 print(json.dumps({"schema": "herdr-roster-map-v1", "sessions": snaps, "input_sent": False}, ensure_ascii=False, indent=2))
@@ -1379,8 +1543,8 @@ def main(argv: list[str] | None = None) -> int:
         result = apply_roster_manifest(manifest, dry_run=args.dry_run)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (RosterError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        code = exc.code if isinstance(exc, RosterError) else type(exc).__name__
+    except (EndpointError, RosterError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        code = exc.code if isinstance(exc, (EndpointError, RosterError)) else type(exc).__name__
         details = exc.details if isinstance(exc, RosterError) else {}
         print(
             json.dumps(

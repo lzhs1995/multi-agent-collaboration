@@ -48,14 +48,15 @@ class FakeRunner:
 def sample_responses():
     return {
         ("status", "--json"): {
-            "client": {"version": "0.9.5", "session": "c4-multiagent"},
+            "client": {"version": "0.9.5", "session": "c4-multiagent", "protocol": 22},
             "server": {
                 "running": True,
                 "status": "running",
                 "compatible": True,
                 "endpoint_compatible": True,
                 "session": "c4-multiagent",
-                "socket": "/tmp/herdr-c4.sock",
+                "socket": "/mock/herdr/sessions/c4-multiagent/herdr.sock",
+                "protocol": 22,
                 "version": "0.9.5",
             },
         },
@@ -189,6 +190,12 @@ def sample_responses():
 
 
 class HerdrRosterTests(unittest.TestCase):
+    def setUp(self):
+        for fixture in (patch.dict("os.environ", {"XDG_CONFIG_HOME": "/mock", "HERDR_SOCKET_PATH": ""}),
+                        patch("herdr_endpoint._socket_identity", return_value=(1, 2))):
+            fixture.start()
+            self.addCleanup(fixture.stop)
+
     def snapshot(self):
         return collect_session_snapshot("c4-multiagent", herdr_bin="herdr", runner=FakeRunner(sample_responses()))
 
@@ -350,7 +357,7 @@ class HerdrRosterTests(unittest.TestCase):
             "sessions": [
                 {
                     "session": "c4-multiagent",
-                    "expect_socket": "/tmp/herdr-c4.sock",
+                    "expect_socket": "/mock/herdr/sessions/c4-multiagent/herdr.sock",
                     "workspace_label": "MAC协作",
                     "tabs": [
                         {"tab_id": "w1:t1", "label": "T1-主控双审"},
