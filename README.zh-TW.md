@@ -42,7 +42,7 @@
 <p align="center"><img src="assets/features-overview.png" width="100%" alt="圖 1：六格編號的離線傳輸測試終端畫面。1 重送得 RECEIPT_EXISTS，改過的正文得 BINDING_CHANGED；2 貼上確認遺失得 ATTEMPT_EXISTS，之後唯讀核對；3 完全相符的原生使用者紀錄回傳唯讀證據；4 assistant 或 tool 的回顯被拒；5 有草稿或對話框時在貼上前以 PROMPT_NOT_EMPTY 拒絕；6 貼上被回報為排隊時不補 Enter，之後的補鍵以 BUDGET_UNAVAILABLE 拒絕；每項測試都印出 OK"></p>
 <p align="center">圖 1. 以合成夾具執行的六項離線傳輸測試（取自<a href="https://youtu.be/TQ26dOofnvs">長片</a>畫面，圖內文字為英文）</p>
 
-畫面只經裁切、縮放與標記。命令由腳本輸入。每項都是公開提交 `ffe6e00` 裡的實際測試，使用合成的終端與轉錄夾具。這六個測試檔在 `main`（`992b448`）上沒有改動，六項測試在那裡同樣通過。它們涵蓋送出與收件，不包括真實的雙代理交接，也不包括後續的讀取、回報與驗收。
+畫面只經裁切、縮放與標記。命令由腳本輸入。每項都是公開提交 `ffe6e00` 裡的實際測試，使用合成的終端與轉錄夾具。這六項測試分布於三個測試檔案。這三個檔案在 `992b448` 均未變更，六項測試也都通過。它們涵蓋送出與收件，不包括真實的雙代理交接，也不包括後續的讀取、回報與驗收。
 
 1. **確認送達後不重送。** 一次確認送達後，同一份正文以 `RECEIPT_EXISTS` 停下，改過的正文以 `BINDING_CHANGED` 停下。夾具總共只記到一次貼上與一次按鍵。
 2. **確認遺失時不重試。** 貼上的回覆遺失時，第二次呼叫以 `ATTEMPT_EXISTS` 停下，不重貼也不按鍵。等原生使用者紀錄出現，呼叫改為唯讀核對，記錄 `input_operations` 為 0。
@@ -77,16 +77,17 @@
 
 ## 版本與協作環境
 
-以下依 GitHub 儲存庫記錄於 **2026-12-05**：
+**2026-12-16 核對。** 下方的檢查步驟固定使用 `v0.5.2`。圖 1 顯示錄製的測試，圖 2 與圖 3 依據 12 月 8 日的版本。
 
 | 參照 | 身分 | 內容 |
 |---|---|---|
-| `v0.5.2` | `f7c8a84`（2026-12-05） | 撰寫本頁時預設分支 `main` 的程式碼。已含 [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110)、[#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)、[#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115) 合入的 Herdr 整合：Herdr 終端內協作、cmux 跨終端協調與章節團隊 |
+| `main` 快照 | [`18a3c4cb`](https://github.com/lzhs1995/multi-agent-collaboration/commit/18a3c4cb5c7b4a74372749febde089a119c69218) | 儲存庫的 [`VERSION`](https://github.com/lzhs1995/multi-agent-collaboration/blob/18a3c4cb5c7b4a74372749febde089a119c69218/VERSION) 為 `0.6.0`，選用的 [`mac-orch`](https://github.com/lzhs1995/multi-agent-collaboration/blob/18a3c4cb5c7b4a74372749febde089a119c69218/scripts/mac_orch.py) 為 `0.6.1`。這兩項變更尚未發布為 GitHub Release。 |
 | GitHub 最新 Release | [`v0.5.0`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.5.0)，`7409ebf`（2026-11-27） | Herdr 與 cmux 協作。tag `v0.5.1`、`v0.5.2` 沒有各自的 GitHub Release |
-| 傳輸版本 | `VERSION` = `0.4.79` | v0.5 線刻意保留，見 [CHANGELOG.md](CHANGELOG.md) 開頭 |
+| `v0.5.2` | `f7c8a84`（2026-12-05） | 下方檢查步驟使用的標籤。已含 [#110](https://github.com/lzhs1995/multi-agent-collaboration/pull/110)、[#111](https://github.com/lzhs1995/multi-agent-collaboration/pull/111)、[#115](https://github.com/lzhs1995/multi-agent-collaboration/pull/115) 合入的 Herdr 整合。Herdr 負責終端內協作，cmux 負責跨終端協調，另支援章節團隊。 |
+| `v0.5.2` 的傳輸版本 | [`VERSION`](https://github.com/lzhs1995/multi-agent-collaboration/blob/f7c8a84a63b11112dd7cdf9896001a86f767711f/VERSION) = `0.4.79` | 此標籤沿用較早的 cmux 訊息傳輸版本。 |
 | 先前的 cmux 線 | [`v0.4.79`](https://github.com/lzhs1995/multi-agent-collaboration/releases/tag/v0.4.79)，`d1f7848` | Herdr 整合之前的 macOS cmux 通訊 |
 
-記錄上表之後，`main` 已前進到 `992b448`（2026-12-08）。[#127](https://github.com/lzhs1995/multi-agent-collaboration/pull/127)、[#128](https://github.com/lzhs1995/multi-agent-collaboration/pull/128) 與 [#124](https://github.com/lzhs1995/multi-agent-collaboration/pull/124) 加入 mac-orch 0.6.0、`herdr-ref` 技能與新的資源佇列；[#129](https://github.com/lzhs1995/multi-agent-collaboration/pull/129) 升為 mac-orch 0.6.1；[#126](https://github.com/lzhs1995/multi-agent-collaboration/pull/126) 回報 Word 鎖的持有時間。`main` 上的 `VERSION` 現為 `0.6.0`。mac-orch 0.6.1 未改動訊息傳輸，見 [CHANGELOG.md](CHANGELOG.md) 開頭。這些變更沒有新的 tag 或 GitHub Release。圖 2、圖 3 描述的是這個 `main`。
+圖 2 和圖 3 以 [`992b448`](https://github.com/lzhs1995/multi-agent-collaboration/commit/992b4482785d07379706237338619053c01349d7)（2026-12-08）為準。[#127](https://github.com/lzhs1995/multi-agent-collaboration/pull/127)、[#128](https://github.com/lzhs1995/multi-agent-collaboration/pull/128) 與 [#124](https://github.com/lzhs1995/multi-agent-collaboration/pull/124) 加入 mac-orch 0.6.0、`herdr-ref` 技能與新的資源佇列。[#129](https://github.com/lzhs1995/multi-agent-collaboration/pull/129) 將 mac-orch 升至 0.6.1，訊息傳輸維持不變。[#126](https://github.com/lzhs1995/multi-agent-collaboration/pull/126) 新增 Word 鎖持有時間的回報。詳見[更新紀錄](CHANGELOG.md)。
 
 本頁先前連結的 Herdr 開發分支已經由 #111 合入。既有任務保留原版本、控制器及原嘗試；移動終端不會自動遷移任務。
 
