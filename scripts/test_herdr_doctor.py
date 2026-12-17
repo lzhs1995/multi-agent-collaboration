@@ -1,5 +1,6 @@
 """Offline diagnostics and public CLI contracts, with no running Herdr."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -50,6 +51,148 @@ class DoctorTests(unittest.TestCase):
 
     def inspect(self):
         return roster.doctor("demo", runner=self.runner, herdr_bin="herdr")
+
+    def caller_fixture(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.lock = Path(home.name) / ".local/state/agent-goal-disk/admission.lock"
+        self.lock.parent.mkdir(parents=True)
+        self.lock.write_bytes(b"keep")
+        env = patch.dict(os.environ, dict(HOME=home.name, HERDR_SESSION="demo", HERDR_PANE_ID="w1:p0",
+                                          CODEX_THREAD_ID="native-fixture"))
+        env.start()
+        self.addCleanup(env.stop)
+        identity = dict(terminal_id="term_1", revision=3, agent="codex",
+                        agent_session=dict(kind="id", value="native-fixture", agent="codex"))
+        for row in (self.agents[0], self.panes[0]):
+            row.update(identity)
+        self.cmux = {"app": "cmux", "caller": {"workspace_ref": "workspace:1", "surface_ref": "surface:2"}}
+        self.ps = b"  1\n"
+
+        def probe(argv, **kwargs):
+            self.assertGreater(kwargs["limit"], 0)
+            if argv == ["cmux", "--json", "identify"]:
+                return json.dumps(self.cmux).encode()
+            self.assertEqual(argv, ["/bin/ps", "-p", "1", "-o", "pid="])
+            return self.ps
+
+        commands = patch.object(roster, "read_bounded", side_effect=probe)
+        self.probe = commands.start()
+        self.addCleanup(commands.stop)
+
+    def caller(self):
+        return roster.doctor("demo", caller=True, runner=self.runner, herdr_bin="herdr")
+
+    def test_caller_probes_only_sender_and_does_not_certify_input_or_admission(self):
+        self.caller_fixture()
+        result = self.caller()
+        self.assertEqual(result["rc"], 0, result)
+        self.assertEqual(result["registration"], "REGISTERED")
+        self.assertEqual(result["delivery"], "UNTESTED")
+        self.assertFalse(result["input_sent"])
+        self.assertTrue(result["read_only"])
+        self.assertEqual(self.calls, [("status", "--json"), ("pane", "list"), ("agent", "list")])
+        self.assertEqual(self.probe.call_count, 2)
+        self.assertEqual(result["checks"]["disk"]["scope"], "admission_lock_only")
+        self.assertEqual(self.lock.read_bytes(), b"keep")
+        for value in ("native-fixture", "private-text", "term_1", "workspace:1", "alpha"):
+            self.assertNotIn(value, json.dumps(result))
+
+    def test_caller_rejects_missing_foreign_and_malformed_context_before_query(self):
+        self.caller_fixture()
+        for key, value, error in (("HERDR_SESSION", "", "CALLER_CONTEXT_MISSING"),
+                                  ("HERDR_SESSION", "elsewhere", "CALLER_SESSION_MISMATCH"),
+                                  ("HERDR_PANE_ID", "not-a-pane", "INVALID_PANE"),
+                                  ("HERDR_PANE_ID", "", "CALLER_CONTEXT_MISSING")):
+            with self.subTest(key=key, value=value), patch.dict(os.environ, {key: value}):
+                result = self.caller()
+                self.assertEqual(result["rc"], 3)
+                self.assertEqual(result["checks"]["herdr"]["status"], error)
+                self.assertEqual(result["checks"]["cmux"]["status"], "OK")
+        self.assertFalse(self.calls)
+
+    def test_caller_registration_cannot_be_inferred_from_a_display_label(self):
+        self.caller_fixture()
+        for changed, expected in ((dict(name=""), "MISSING_NAME"), (dict(name="Bad Name"), "INVALID_NAME"),
+                                  (dict(agent_session=None), "IDENTITY_UNCONFIRMED"),
+                                  (dict(terminal_id="other"), "CALLER_IDENTITY_MISMATCH")):
+            with self.subTest(expected=expected), patch.dict(self.agents[0], changed):
+                result = self.caller()
+                self.assertEqual((result["rc"], result["registration"]), (4, expected))
+        with patch.dict(os.environ, CODEX_THREAD_ID="another"):
+            self.assertEqual(self.caller()["registration"], "CALLER_IDENTITY_MISMATCH")
+        self.agents.append(dict(pane_id="w1:p2", name="alpha"))
+        self.assertEqual(self.caller()["registration"], "AMBIGUOUS_NAME")
+        self.agents.clear()
+        self.assertEqual(self.caller()["registration"], "PANE_UNRECOGNIZED")
+
+    def test_two_incomplete_or_ambiguous_rows_cannot_verify_identity(self):
+        self.caller_fixture()
+        for changed in (dict(agent=None), dict(revision=None), dict(launch_pending=True),
+                        dict(agent_session=dict(kind="id", value="native-fixture", agent="other"))):
+            with patch.dict(self.agents[0], changed), patch.dict(self.panes[0], changed):
+                self.assertEqual(self.caller()["registration"], "IDENTITY_UNCONFIRMED")
+        with patch.dict(os.environ):
+            os.environ.pop("CODEX_THREAD_ID")
+            self.assertEqual(self.caller()["registration"], "CALLER_IDENTITY_MISMATCH")
+        self.panes[1]["terminal_id"] = "term_1"
+        self.assertEqual(self.caller()["registration"], "IDENTITY_UNCONFIRMED")
+
+    def test_failures_are_independent_and_output_is_private(self):
+        self.caller_fixture()
+        self.lock.unlink()
+        self.probe.side_effect = [PermissionError("private-text"), subprocess.TimeoutExpired(["private-text"], 3)]
+        with patch.object(roster, "resolve_endpoint", side_effect=EndpointError("CONNECTION_REFUSED")):
+            result = self.caller()
+        self.assertEqual(result["rc"], 3)
+        self.assertEqual({k: v["status"] for k, v in result["checks"].items()},
+                         dict(herdr="CONNECTION_REFUSED", cmux="CALLER_ACCESS_DENIED", ps="TIMEOUT", disk="LOCK_MISSING"))
+        self.assertNotIn("private-text", json.dumps(result))
+        self.assertFalse(self.lock.exists())
+
+    def test_failed_herdr_list_does_not_imply_the_peer_is_offline(self):
+        self.caller_fixture()
+        def denied(argv, **kwargs):
+            if argv[-2:] == ["agent", "list"]:
+                return subprocess.CompletedProcess(argv, 1, "", "private-text Operation not permitted")
+            return self.runner(argv, **kwargs)
+        result = roster.doctor("demo", caller=True, runner=denied, herdr_bin="herdr")
+        self.assertEqual(result["checks"]["herdr"]["status"], "CALLER_ACCESS_DENIED")
+        self.assertEqual(result["registration"], "UNKNOWN")
+        self.assertNotIn("private-text", json.dumps(result))
+
+    def test_focused_window_and_wrong_pid_do_not_pass(self):
+        self.caller_fixture()
+        self.cmux["focused"] = self.cmux.pop("caller")
+        self.ps = b"11"
+        result = self.caller()
+        self.assertEqual(result["checks"]["cmux"]["status"], "CALLER_UNBOUND")
+        self.assertEqual(result["checks"]["ps"]["status"], "INVALID_RESPONSE")
+
+    def test_lock_busy_missing_permissions_and_links_are_distinct(self):
+        self.caller_fixture()
+        with self.lock.open("rb") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.caller()["checks"]["disk"]["status"], "LOCK_BUSY")
+        with patch.object(roster.os, "open", side_effect=PermissionError()):
+            self.assertEqual(self.caller()["checks"]["disk"]["status"], "CALLER_ACCESS_DENIED")
+        actual = self.lock.rename(self.lock.with_name("other"))
+        self.lock.symlink_to(actual)
+        self.assertEqual(self.caller()["checks"]["disk"]["status"], "INVALID_LOCK")
+        self.assertEqual(actual.read_bytes(), b"keep")
+
+    def test_caller_cli_exit_code_and_name_preview_are_explicit(self):
+        self.caller_fixture()
+        self.agents[0]["name"] = None
+        preview = self.caller()
+        with patch.object(roster, "doctor", return_value=preview) as doctor, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(roster.main(["doctor", "--session", "demo", "--caller", "--json"]), 4)
+            doctor.assert_called_once_with("demo", caller=True)
+        with patch("herdr_registry.ensure_caller_name", return_value={"ok": True}) as ensure, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(roster.main(["reconcile", "--session", "demo", "--ensure-caller-name", "alpha"]), 0)
+            self.assertEqual(ensure.call_args.args, ("demo", "w1:p0", "alpha"))
+            self.assertFalse(ensure.call_args.kwargs["apply"])
 
     def test_low_disk_keeps_diagnostics_without_screen_or_mutation(self):
         with patch("builtins.open", side_effect=AssertionError("unexpected file")):

@@ -42,6 +42,52 @@ to send. The client pins an existing Unix socket and requires a matching server.
 A path of 104 bytes or more cannot fit the Darwin socket field with its NUL.
 Never shorten it by changing HOME, making a link or starting another session.
 
+### Check the sending process
+
+On first use, after resume and after an upgrade, run this from the actual
+sender's tool environment. Select its own Herdr session even when sending
+across sessions. Use the regular doctor separately for the destination.
+
+~~~sh
+python3 -IB scripts/herdr_roster.py doctor --session "$session" --caller --json
+~~~
+
+The caller check reads the local Herdr lists, cmux caller binding, PID 1
+and the existing disk admission lock. It never creates the lock, cleans
+leases, takes a capacity reservation or scans other panes' screens. A busy
+lock is a separate result from denied access. Run the normal disk admission
+tool for any planned write. Plain cmux terminals use the cmux identity path.
+
+- Exit 0 means the four probes passed and the caller's identity and short
+  name were verified. The full session audit is separate.
+- Exit 3 means a capability, context or host check failed. Inspect each
+  `checks` entry and `errors`. For `CALLER_ACCESS_DENIED` inspect the calling
+  process's actual permissions. For `SOCKET_MISSING`, `CONNECTION_REFUSED` or
+  `SERVER_NOT_RUNNING` check the pinned service with its owner.
+- Exit 4 means the checks ran but registration needs attention. A missing
+  native ID, unexpected terminal, duplicate name or mismatched Codex thread
+  requires owner verification. Preserve all existing names.
+
+For `MISSING_NAME` only, the owner of a verified Codex pane with an approved
+pane label can preview its assigned short code. Set `code` to that exact code.
+
+~~~sh
+python3 -IB scripts/herdr_roster.py reconcile --session "$session" --ensure-caller-name "$code" --dry-run --json
+~~~
+
+Only for a reviewed one-name plan, in an exclusive naming window, replace
+`--dry-run` with `--apply --exclusive`. The caller mode fills just the missing
+agent name, verifies it and records the binding. Re-run the caller check.
+If the result is uncertain, inspect live metadata and the registry before
+any further action. Other panes stay under their own owners.
+
+All diagnostic results keep `delivery=UNTESTED`. Verify both directions with
+distinct authorized markers, new native receipt records and matching replies.
+Keep the original attempt on timeout. A queue entry alone cannot establish
+that the peer handled the message. Never resend to obtain missing evidence.
+
+### Record and restore approved names
+
 Only the owner may record already approved names with
 `python3 -IB scripts/herdr_roster.py record-registry --session "$session" --pane "$pane"`.
 Repeat `--pane` for each named target. The default file is

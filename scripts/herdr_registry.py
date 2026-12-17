@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from collaboration_profile import ProfileError, verify_target
-from herdr_endpoint import EndpointError, read_bounded, resolve_endpoint
+from herdr_endpoint import EndpointError, current_session, read_bounded, resolve_endpoint
 
 
 MAX_BYTES = 1024 * 1024
@@ -155,10 +155,15 @@ def _read(path):
     return data
 
 
-def _save(path, before, data, directory_fd):
+def _registry_bytes(data):
     _validate(data)
     raw = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
     _require(len(raw) <= MAX_BYTES, "LIMIT_EXCEEDED")
+    return raw
+
+
+def _save(path, before, data, directory_fd):
+    raw = _registry_bytes(data)
     _capacity(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".roster-")
     try:
@@ -267,10 +272,56 @@ def _record(ep, runner, path, before, panes, report):
     report.update(recorded=list(panes), registry_written=True)
 
 
-def _reconcile(ep, runner, path, before, apply, exclusive, report):
-    entries = [dict(row) for row in before["entries"] if row["session"] == ep.session]
-    _require(entries, "SESSION_NOT_RECORDED")
-    pending = _plan(ep, _snapshot(ep, runner), entries)
+def caller_identity(ep, snapshot, pane):
+    """Require a unique live binding for the caller across both lists."""
+    live = _observe(ep, snapshot, pane)
+    _require(all(isinstance(live[key], str) and live[key].strip()
+                 for key in ("expected_cli", "native_session_id", "terminal_id")), "INCOMPLETE_IDENTITY")
+    thread = os.environ.get("CODEX_THREAD_ID")
+    if live["expected_cli"] == "codex" or thread is not None:
+        _require(thread and live["expected_cli"] == "codex" and live["native_session_id"] == thread,
+                 "CALLER_IDENTITY_MISMATCH")
+    for rows in snapshot.values():
+        for other, row in rows.items():
+            if other != pane:
+                _require(row.get("terminal_id") != live["terminal_id"] and
+                         (row.get("agent_session") or {}).get("value") != live["native_session_id"],
+                         "TARGET_NOT_UNIQUE")
+    return live
+
+
+def _caller_registry(ep, snapshot, before, pane, name):
+    """Build a single entry from the observed identity and an owner-supplied short name."""
+    live = caller_identity(ep, snapshot, pane)
+    _require(live["expected_cli"] == "codex", "CALLER_IDENTITY_MISMATCH")
+    # Only the short name may be absent. Validate the original label as-is.
+    live["agent_name"] = name
+    rows = list(before["entries"]) if before else []
+    now = _now()
+    for row in rows:
+        if row["session"] == ep.session and row["pane_id"] == pane:
+            _require(all(row[k] == v for k, v in live.items()), "REGISTRY_CONFLICT")
+            break
+    else:
+        row = dict(**live, source="owner_verified", stale=False, recorded_at=now, last_verified_at=now)
+        rows.append(row)
+    data = dict(schema_version=1, recorded_at=before["recorded_at"] if before else now,
+                last_verified_at=now, stale=False, entries=rows)
+    # Reject oversized first-time records before any rename can be attempted.
+    _registry_bytes(data)
+    return data, [dict(row)]
+
+
+def _reconcile(ep, runner, path, before, apply, exclusive, report, *, caller=None):
+    data = before
+    if caller is None:
+        entries = [dict(row) for row in data["entries"] if row["session"] == ep.session]
+        _require(entries, "SESSION_NOT_RECORDED")
+        snapshot = _snapshot(ep, runner)
+    else:
+        snapshot = _snapshot(ep, runner)
+        data, entries = _caller_registry(ep, snapshot, before, *caller)
+    pending = _plan(ep, snapshot, entries)
     report.update(planned=pending, unchanged=[row["pane_id"] for row in entries
                   if not any(op["pane_id"] == row["pane_id"] for op in pending)])
     if not apply:
@@ -279,6 +330,8 @@ def _reconcile(ep, runner, path, before, apply, exclusive, report):
     if not pending:
         return
     _require(exclusive is True, "EXCLUSIVE_WINDOW_REQUIRED")
+    if before is None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     targets = {row["pane_id"]: row for row in entries}
     with _locked(Path(ep.socket).parent), _locked(path.parent) as directory_fd:
         for i, action in enumerate(pending):
@@ -299,12 +352,12 @@ def _reconcile(ep, runner, path, before, apply, exclusive, report):
             row["last_verified_at"] = _now()
             report["completed"].append(action)
             report["unconfirmed"] = None
-        rows = [targets[r["pane_id"]] if r["session"] == ep.session else r for r in before["entries"]]
-        _save(path, before, dict(before, entries=rows, last_verified_at=_now()), directory_fd)
+        rows = [targets.get(r["pane_id"], r) if r["session"] == ep.session else r for r in data["entries"]]
+        _save(path, before, dict(data, entries=rows, last_verified_at=_now()), directory_fd)
         report["registry_written"] = True
 
 
-def _run(session, registry_path, herdr_bin, runner, *, apply=False, exclusive=False, panes=None):
+def _run(session, registry_path, herdr_bin, runner, *, apply=False, exclusive=False, panes=None, caller=None):
     path = (Path(registry_path) if registry_path is not None else
             Path.home() / ".local/state/multi-agent-collaboration/herdr/roster-registry.json")
     report = dict(session=session, registry=str(path), ok=False, errors=[], read_only=not apply,
@@ -313,12 +366,22 @@ def _run(session, registry_path, herdr_bin, runner, *, apply=False, exclusive=Fa
     try:
         _require(path.is_absolute() and ".." not in path.parts, "INVALID_REGISTRY_PATH")
         _require(not exclusive or apply, "EXCLUSIVE_REQUIRES_APPLY")
+        if caller is not None:
+            pane, _ = caller
+            _require(pane and pane == os.environ.get("HERDR_PANE_ID"), "CALLER_PANE_MISMATCH")
+            _require(session and session == current_session() and
+                     (session == "default" or session == os.environ.get("HERDR_SESSION")),
+                     "CALLER_SESSION_MISMATCH")
+            _require(type(apply) is bool and type(exclusive) is bool, "INVALID_MODE")
         before = _read(path)
-        if panes is None:
+        if panes is None and caller is None:
             _require(before, "REGISTRY_MISSING")
         ep = resolve_endpoint(session, runner=runner, herdr_bin=herdr_bin)
+        if caller is not None:
+            inherited = os.environ.get("HERDR_SOCKET_PATH")
+            _require(ep.session == session and (not inherited or inherited == ep.socket), "SERVER_CHANGED")
         if panes is None:
-            _reconcile(ep, runner, path, before, apply, exclusive, report)
+            _reconcile(ep, runner, path, before, apply, exclusive, report, caller=caller)
         else:
             _record(ep, runner, path, before, panes, report)
         report["ok"] = True
@@ -339,3 +402,10 @@ def record_registry(session, panes, *, registry_path=None, herdr_bin=None, runne
 def reconcile(session, *, apply=False, exclusive=False, registry_path=None, herdr_bin=None, runner=None):
     """Exclusive asserts the caller holds the naming window. It cannot provide server CAS."""
     return _run(session, registry_path, herdr_bin, runner, apply=apply, exclusive=exclusive)
+
+
+def ensure_caller_name(session, pane, name, *, apply=False, exclusive=False, registry_path=None,
+                       herdr_bin=None, runner=None):
+    """Preview or fill only the current pane's empty short name in an owner-controlled window."""
+    return _run(session, registry_path, herdr_bin, runner, apply=apply, exclusive=exclusive,
+                caller=(pane, name))
