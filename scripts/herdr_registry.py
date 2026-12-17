@@ -275,7 +275,7 @@ def _record(ep, runner, path, before, panes, report):
 def caller_identity(ep, snapshot, pane):
     """Require a unique live binding for the caller across both lists."""
     live = _observe(ep, snapshot, pane)
-    _require(all(isinstance(live[key], str) and live[key].strip()
+    _require(all(isinstance(live[key], str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", live[key])
                  for key in ("expected_cli", "native_session_id", "terminal_id")), "INCOMPLETE_IDENTITY")
     thread = os.environ.get("CODEX_THREAD_ID")
     if live["expected_cli"] == "codex" or thread is not None:

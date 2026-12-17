@@ -58,7 +58,9 @@ class DoctorTests(unittest.TestCase):
         self.lock = Path(home.name) / ".local/state/agent-goal-disk/admission.lock"
         self.lock.parent.mkdir(parents=True)
         self.lock.write_bytes(b"keep")
+        workspace, surface = (f"00000000-0000-4000-8000-00000000000{x}" for x in "ab")
         env = patch.dict(os.environ, dict(HOME=home.name, HERDR_SESSION="demo", HERDR_PANE_ID="w1:p0",
+                                          CMUX_WORKSPACE_ID=workspace.upper(), CMUX_SURFACE_ID=surface,
                                           CODEX_THREAD_ID="native-fixture"))
         env.start()
         self.addCleanup(env.stop)
@@ -66,12 +68,14 @@ class DoctorTests(unittest.TestCase):
                         agent_session=dict(kind="id", value="native-fixture", agent="codex"))
         for row in (self.agents[0], self.panes[0]):
             row.update(identity)
-        self.cmux = {"app": "cmux", "caller": {"workspace_ref": "workspace:1", "surface_ref": "surface:2"}}
+        self.cmux = dict(app="cmux", caller=dict(workspace_ref="workspace:1", surface_ref="surface:2",
+                                                workspace_id=workspace, surface_id=surface,
+                                                surface_type="terminal", is_browser_surface=False))
         self.ps = b"  1\n"
 
         def probe(argv, **kwargs):
             self.assertGreater(kwargs["limit"], 0)
-            if argv == ["cmux", "--json", "identify"]:
+            if argv == ["cmux", "--json", "--id-format", "both", "identify"]:
                 return json.dumps(self.cmux).encode()
             self.assertEqual(argv, ["/bin/ps", "-p", "1", "-o", "pid="])
             return self.ps
@@ -128,7 +132,7 @@ class DoctorTests(unittest.TestCase):
 
     def test_two_incomplete_or_ambiguous_rows_cannot_verify_identity(self):
         self.caller_fixture()
-        for changed in (dict(agent=None), dict(revision=None), dict(launch_pending=True),
+        for changed in (dict(agent=None), dict(revision=None), dict(launch_pending=True), dict(terminal_id="bad id"),
                         dict(agent_session=dict(kind="id", value="native-fixture", agent="other"))):
             with patch.dict(self.agents[0], changed), patch.dict(self.panes[0], changed):
                 self.assertEqual(self.caller()["registration"], "IDENTITY_UNCONFIRMED")
@@ -160,6 +164,29 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(result["checks"]["herdr"]["status"], "CALLER_ACCESS_DENIED")
         self.assertEqual(result["registration"], "UNKNOWN")
         self.assertNotIn("private-text", json.dumps(result))
+
+    def test_duplicate_json_keys_cannot_hide_a_different_name_or_caller(self):
+        self.caller_fixture()
+        def duplicate(argv, **kwargs):
+            response = self.runner(argv, **kwargs)
+            response.stdout = response.stdout.replace('"name": "alpha"', '"name":"other","name":"alpha"')
+            return response
+        self.probe.side_effect = [b'{"caller":{},"caller":{}}', b"1"]
+        result = roster.doctor("demo", caller=True, runner=duplicate, herdr_bin="herdr")
+        self.assertEqual(result["registration"], "UNKNOWN")
+        for check in ("herdr", "cmux"):
+            self.assertEqual(result["checks"][check]["status"], "DUPLICATE_KEY")
+
+    def test_cmux_requires_matching_terminal_uuids_and_valid_refs(self):
+        self.caller_fixture()
+        caller = self.cmux["caller"]
+        for changed in (dict(workspace_ref="?"), dict(surface_ref="-"), dict(surface_type="browser"),
+                        dict(is_browser_surface=True), dict(surface_id=caller["workspace_id"]),
+                        dict(workspace_id=caller["surface_id"]), dict(workspace_id="invalid")):
+            with self.subTest(changed=changed), patch.dict(caller, changed):
+                self.assertEqual(self.caller()["rc"], 3)
+        with patch.dict(os.environ, CMUX_WORKSPACE_ID=""):
+            self.assertEqual(self.caller()["checks"]["cmux"]["status"], "CALLER_UNBOUND")
 
     def test_focused_window_and_wrong_pid_do_not_pass(self):
         self.caller_fixture()

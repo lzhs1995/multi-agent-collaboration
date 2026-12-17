@@ -52,8 +52,9 @@ across sessions. Use the regular doctor separately for the destination.
 python3 -IB scripts/herdr_roster.py doctor --session "$session" --caller --json
 ~~~
 
-The caller check reads the local Herdr lists, cmux caller binding, PID 1
-and the existing disk admission lock. It never creates the lock, cleans
+The caller check reads the local Herdr lists, matches the cmux terminal's
+workspace and surface UUIDs to the inherited IDs, checks PID 1 visibility
+and tests the existing disk admission lock. It never creates the lock, cleans
 leases, takes a capacity reservation or scans other panes' screens. A busy
 lock is a separate result from denied access. Run the normal disk admission
 tool for any planned write. Plain cmux terminals use the cmux identity path.

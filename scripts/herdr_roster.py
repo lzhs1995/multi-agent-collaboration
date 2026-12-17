@@ -1329,13 +1329,30 @@ def _host_capacity():
     return stats
 
 
+def _doctor_object(pairs):
+    obj = dict(pairs)
+    _checked(len(obj) == len(pairs), "DUPLICATE_KEY")
+    return obj
+
+
 def _probe_cmux():
-    data = json.loads(read_bounded(["cmux", "--json", "identify"],
-                                   deadline=time.monotonic() + 4, limit=65536))
+    raw = read_bounded(["cmux", "--json", "--id-format", "both", "identify"],
+                       deadline=time.monotonic() + 4, limit=65536)
+    data = json.loads(raw, object_pairs_hook=_doctor_object)
     _checked(isinstance(data, dict) and data.get("app") == "cmux", "INVALID_RESPONSE")
     caller = data.get("caller")
-    _checked(isinstance(caller, dict) and all(isinstance(caller.get(key), str) and caller[key].strip()
-                                              for key in ("workspace_ref", "surface_ref")), "CALLER_UNBOUND")
+    _checked(isinstance(caller, dict), "CALLER_UNBOUND")
+    _checked(caller.get("surface_type") == "terminal" and caller.get("is_browser_surface") is False,
+             "CALLER_NOT_TERMINAL")
+    for kind in ("workspace", "surface"):
+        ref = caller.get(kind + "_ref")
+        identity = caller.get(kind + "_id")
+        expected = os.environ.get(f"CMUX_{kind.upper()}_ID")
+        _checked(isinstance(ref, str) and re.fullmatch(kind + r":[0-9]+", ref), "INVALID_RESPONSE")
+        _checked(isinstance(identity, str) and re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", identity), "INVALID_RESPONSE")
+        _checked(expected, "CALLER_UNBOUND")
+        _checked(expected.lower() == identity.lower(), "CALLER_IDENTITY_MISMATCH")
 
 
 def _probe_ps():
@@ -1436,7 +1453,7 @@ def doctor(session, *, herdr_bin=None, runner=None, caller=False):
             raw = proc.stdout
         endpoint.verify()
         _checked(time.monotonic() < deadline, "TIMEOUT")
-        return json.loads(raw)["result"]
+        return json.loads(raw, object_pairs_hook=_doctor_object)["result"]
 
     def indexed(kind):
         rows = query(kind, "list")[kind + "s"]
