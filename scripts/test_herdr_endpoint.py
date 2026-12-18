@@ -1,4 +1,5 @@
 """Offline tests for local Herdr endpoint selection, with no running Herdr required."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -213,6 +214,65 @@ class HerdrEndpointTests(unittest.TestCase):
         self.assertEqual(ep.read_bounded(argv, **kwargs), b"test\n")
         with self.assertRaisesRegex(ep.EndpointError, "LIMIT_EXCEEDED"):
             ep.read_bounded(argv, **dict(kwargs, limit=4))
+
+    def test_socket_permission_failure_never_uses_a_second_root(self):
+        env = dict(self.env, HERDR_SOCKET_PATH="/blocked/herdr/sessions/sample/herdr.sock")
+        for code in (errno.EPERM, errno.EACCES):
+            with self.subTest(code=code), patch.object(ep.os, "lstat", side_effect=OSError(code, "private")) as lookup:
+                with self.assertRaisesRegex(ep.EndpointError, "^CALLER_ACCESS_DENIED$"):
+                    ep.resolve_endpoint("sample", env, self.status)
+                lookup.assert_called_once_with(env["HERDR_SOCKET_PATH"])
+        self.assertFalse(self.calls)
+
+    def test_status_os_errors_report_specific_causes(self):
+        self.bind()
+        for error, expected in ((errno.EPERM, "CALLER_ACCESS_DENIED"), (errno.EACCES, "CALLER_ACCESS_DENIED"),
+                                (errno.ECONNREFUSED, "CONNECTION_REFUSED"), (errno.ETIMEDOUT, "TIMEOUT"),
+                                (errno.ENOENT, "SOURCE_UNAVAILABLE")):
+            runner = Mock(side_effect=OSError(error, "private"))
+            with self.subTest(error=error), self.assertRaises(ep.EndpointError) as caught:
+                ep.resolve_endpoint("sample", self.env, runner)
+            self.assertEqual(str(caught.exception), expected)
+            runner.assert_called_once()
+
+    def test_classify_only_failed_stderr_and_do_not_echo_it(self):
+        self.bind()
+        samples = {
+            "CALLER_ACCESS_DENIED": [b"EPERM", "EACCES", "PermissionDenied", "Permission denied",
+                                     "Operation not permitted", "[Errno 13]", "(os error 1)"],
+            "SOCKET_MISSING": ["No such file or directory"],
+            "CONNECTION_REFUSED": ["Connection refused"],
+            "SERVER_NOT_RUNNING": ["SERVER_NOT_RUNNING"],
+            "TIMEOUT": ["connection timed out"],
+            "SOURCE_UNAVAILABLE": ["[Errno 130] (os error 111)", "unrecognized response"],
+        }
+        for expected, messages in samples.items():
+            for message in messages:
+                runner = Mock(return_value=subprocess.CompletedProcess([], 1, "private EPERM", message))
+                with self.subTest(message=message), self.assertRaises(ep.EndpointError) as caught:
+                    ep.resolve_endpoint("sample", self.env, runner)
+                self.assertEqual(str(caught.exception), expected)
+                runner.assert_called_once()
+
+    def test_reader_drains_both_pipes_and_hides_diagnostics(self):
+        child = ("import os; os.write(2, b'private Operation not permitted: ' + b'x' * 262144); "
+                 "os.write(1, b'y' * 262144); os.write(2, b'z' * 262144)")
+        argv = [sys.executable, "-IB", "-c", child]
+        kwargs = dict(deadline=time.monotonic() + 10, limit=262144)
+        self.assertEqual(ep.read_bounded(argv, **kwargs), b"y" * 262144)
+        argv[-1] += "; raise SystemExit(1)"
+        with patch.object(ep, "failure_code", wraps=ep.failure_code) as classify:
+            with self.assertRaisesRegex(ep.EndpointError, "^CALLER_ACCESS_DENIED$"):
+                ep.read_bounded(argv, **kwargs)
+            self.assertEqual(len(classify.call_args.args[0]), ep.STDERR_CLASSIFY_LIMIT)
+
+    def test_bounded_reader_permission_and_deadline(self):
+        with patch.object(subprocess, "Popen", side_effect=PermissionError(errno.EPERM, "private")):
+            with self.assertRaisesRegex(ep.EndpointError, "^CALLER_ACCESS_DENIED$"):
+                ep.read_bounded(["herdr"], deadline=time.monotonic() + 5, limit=32)
+        argv = [sys.executable, "-IB", "-c", "import os, time; os.close(1); time.sleep(5)"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            ep.read_bounded(argv, deadline=time.monotonic() + 0.1, limit=32)
 
 
 if __name__ == "__main__":

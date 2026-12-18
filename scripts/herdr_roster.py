@@ -29,7 +29,7 @@ from typing import Any
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from herdr_endpoint import EndpointError, current_session, read_bounded, resolve_endpoint
+from herdr_endpoint import EndpointError, current_session, failure_code, read_bounded, resolve_endpoint
 
 
 HERDR_DEFAULT_BIN = "/opt/homebrew/bin/herdr"
@@ -1329,7 +1329,102 @@ def _host_capacity():
     return stats
 
 
-def doctor(session, *, herdr_bin=None, runner=None):
+def _doctor_object(pairs):
+    obj = dict(pairs)
+    _checked(len(obj) == len(pairs), "DUPLICATE_KEY")
+    return obj
+
+
+def _probe_cmux():
+    raw = read_bounded(["cmux", "--json", "--id-format", "both", "identify"],
+                       deadline=time.monotonic() + 4, limit=65536)
+    data = json.loads(raw, object_pairs_hook=_doctor_object)
+    _checked(isinstance(data, dict) and data.get("app") == "cmux", "INVALID_RESPONSE")
+    caller = data.get("caller")
+    _checked(isinstance(caller, dict), "CALLER_UNBOUND")
+    _checked(caller.get("surface_type") == "terminal" and caller.get("is_browser_surface") is False,
+             "CALLER_NOT_TERMINAL")
+    for kind in ("workspace", "surface"):
+        ref = caller.get(kind + "_ref")
+        identity = caller.get(kind + "_id")
+        expected = os.environ.get(f"CMUX_{kind.upper()}_ID")
+        _checked(isinstance(ref, str) and re.fullmatch(kind + r":[0-9]+", ref), "INVALID_RESPONSE")
+        _checked(isinstance(identity, str) and re.fullmatch(
+            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", identity), "INVALID_RESPONSE")
+        _checked(expected, "CALLER_UNBOUND")
+        _checked(expected.lower() == identity.lower(), "CALLER_IDENTITY_MISMATCH")
+
+
+def _probe_ps():
+    raw = read_bounded(["/bin/ps", "-p", "1", "-o", "pid="], deadline=time.monotonic() + 3, limit=256)
+    _checked(raw.strip() == b"1", "INVALID_RESPONSE")
+
+
+def _probe_disk_lock():
+    """Mirror the admission gate's append access without creating files or reaping leases."""
+    import fcntl
+
+    path = Path.home() / ".local/state/agent-goal-disk/admission.lock"
+    try:
+        info = path.lstat()
+        _checked(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(), "INVALID_LOCK")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        raise EndpointError("LOCK_MISSING") from None
+    try:
+        _checked(os.path.samestat(info, os.fstat(fd)), "LOCK_CHANGED")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise EndpointError("LOCK_BUSY") from None
+        _checked(os.path.samestat(info, path.lstat()), "LOCK_CHANGED")
+    finally:
+        os.close(fd)
+
+
+def _capability(probe):
+    try:
+        probe()
+        return {"status": "OK"}
+    except (EndpointError, RosterError) as exc:
+        code = exc.code
+    except PermissionError:
+        code = "CALLER_ACCESS_DENIED"
+    except FileNotFoundError:
+        code = "COMMAND_MISSING"
+    except subprocess.TimeoutExpired:
+        code = "TIMEOUT"
+    except (ValueError, TypeError, RecursionError):
+        code = "INVALID_RESPONSE"
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        code = "SOURCE_UNAVAILABLE"
+    return {"status": code}
+
+
+def _caller_registration(endpoint, pane_id, panes, agents):
+    from herdr_registry import RegistryError, caller_identity
+
+    if pane_id not in agents:
+        return "PANE_UNRECOGNIZED"
+    try:
+        identity = caller_identity(endpoint, {"pane": panes, "agent": agents}, pane_id)
+    except RegistryError as exc:
+        if str(exc) in {"INCONSISTENT_SNAPSHOT", "CALLER_IDENTITY_MISMATCH"}:
+            return "CALLER_IDENTITY_MISMATCH"
+        return "IDENTITY_UNCONFIRMED"
+    except (KeyError, TypeError, AttributeError):
+        return "IDENTITY_UNCONFIRMED"
+    name = identity["agent_name"]
+    if name in (None, ""):
+        return "MISSING_NAME"
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+        return "INVALID_NAME"
+    if sum(row.get("name") == name for row in agents.values()) != 1:
+        return "AMBIGUOUS_NAME"
+    return "REGISTERED"
+
+
+def doctor(session, *, herdr_bin=None, runner=None, caller=False):
     """Read endpoint and registration metadata. No pane text or naming operations."""
     report = dict(schema="herdr-roster-doctor-v1", session=session, read_only=True, input_sent=False,
                   socket=None, protocol=None, server_version=None, roster_status="UNKNOWN",
@@ -1339,6 +1434,10 @@ def doctor(session, *, herdr_bin=None, runner=None):
         errors.append("DISK_UNAVAILABLE")
     if report["swap_total_bytes"] is None or report["swap_used_bytes"] is None:
         errors.append("SWAP_UNAVAILABLE")
+    if caller:
+        pane_id = os.environ.get("HERDR_PANE_ID", "")
+        report.update(pane=None, registration="UNKNOWN", delivery="UNTESTED", checks={})
+        host_errors = len(errors)
     deadline = time.monotonic() + 8
 
     def query(*args):
@@ -1349,11 +1448,12 @@ def doctor(session, *, herdr_bin=None, runner=None):
         else:
             proc = runner(argv, env=endpoint.env, timeout=deadline - time.monotonic(),
                           capture_output=True, text=True, check=False)
-            _checked(proc.returncode == 0, "SOURCE_UNAVAILABLE")
+            if proc.returncode:
+                raise EndpointError(failure_code(getattr(proc, "stderr", None)))
             raw = proc.stdout
         endpoint.verify()
         _checked(time.monotonic() < deadline, "TIMEOUT")
-        return json.loads(raw)["result"]
+        return json.loads(raw, object_pairs_hook=_doctor_object)["result"]
 
     def indexed(kind):
         rows = query(kind, "list")[kind + "s"]
@@ -1367,16 +1467,26 @@ def doctor(session, *, herdr_bin=None, runner=None):
         return result
 
     try:
+        if caller:
+            _checked(pane_id and current_session(), "CALLER_CONTEXT_MISSING")
+            _checked(re.fullmatch(r"w[A-Za-z0-9]+:p[A-Za-z0-9]+", pane_id), "INVALID_PANE")
+            _checked(current_session() == session, "CALLER_SESSION_MISMATCH")
+            report["pane"] = pane_id
         endpoint = resolve_endpoint(session, runner=runner, deadline=deadline,
                                     herdr_bin=herdr_bin or resolve_herdr_bin())
+        if caller and os.environ.get("HERDR_SOCKET_PATH"):
+            _checked(os.environ["HERDR_SOCKET_PATH"] == endpoint.socket, "SERVER_CHANGED")
         report.update(socket=endpoint.socket, protocol=endpoint.protocol, server_version=endpoint.version)
         if not endpoint.version:
             errors.append("SERVER_VERSION_UNKNOWN")
         panes, agents = indexed("pane"), indexed("agent")
         _checked(agents.keys() <= panes.keys(), "INCONSISTENT_SNAPSHOT")
         report["pane_count"] = len(panes)
+        if caller:
+            report["registration"] = _caller_registration(endpoint, pane_id, panes, agents)
         unnamed = False
-        for pid, pane in panes.items():
+        # The caller check needs no process information from unrelated panes.
+        for pid, pane in (() if caller else panes.items()):
             agent = agents.get(pid)
             if agent is not None:
                 if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", agent.get("name") or ""):
@@ -1391,13 +1501,25 @@ def doctor(session, *, herdr_bin=None, runner=None):
                 pane_id=pid, foreground_kind=observed["inferred_kind"] or "unknown",
                 reason="AGENT_UNRECOGNIZED_BY_HERDR" if observed["inferred_kind"] else "UNKNOWN_PROCESS"))
         # This summary covers agent registrations only. Full spatial checks belong to audit.
-        report["roster_status"] = "ROSTER_UNINITIALIZED" if unnamed or report["unrecognized_panes"] else "OK"
+        if not caller:
+            report["roster_status"] = "ROSTER_UNINITIALIZED" if unnamed or report["unrecognized_panes"] else "OK"
     except (EndpointError, RosterError) as exc:
         errors.append(exc.code)
+    except PermissionError:
+        errors.append("CALLER_ACCESS_DENIED")
     except subprocess.TimeoutExpired:
         errors.append("TIMEOUT")
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         errors.append("SOURCE_UNAVAILABLE")
+    if caller:
+        checks = report["checks"]
+        checks["herdr"] = {"status": errors[host_errors] if len(errors) > host_errors else "OK"}
+        for key, probe in (("cmux", _probe_cmux), ("ps", _probe_ps), ("disk", _probe_disk_lock)):
+            checks[key] = _capability(probe)
+            if checks[key]["status"] != "OK":
+                errors.append(key.upper() + "_" + checks[key]["status"])
+        checks["disk"]["scope"] = "admission_lock_only"
+        report["rc"] = 3 if errors else 0 if report["registration"] == "REGISTERED" else 4
     return report
 
 
@@ -1455,11 +1577,15 @@ def main(argv: list[str] | None = None) -> int:
         tool = sub.add_parser(command, help=help_text, allow_abbrev=False)
         tool.add_argument("--session", required=True)
         tool.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-        if command != "doctor":
+        if command == "doctor":
+            tool.add_argument("--caller", action="store_true", help="Check this sender's registration and local capabilities")
+        else:
             tool.add_argument("--registry", type=Path, help="Absolute registry path in a private directory")
         if command == "record-registry":
             tool.add_argument("--pane", action="append", required=True, help="Approved pane id, repeat as needed")
         if command == "reconcile":
+            tool.add_argument("--ensure-caller-name", metavar="CODE",
+                              help="Only fill this caller's missing, owner-approved agent name")
             mode = tool.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true", help="Read-only preview (default)")
             mode.add_argument("--apply", action="store_true", help="Restore missing values only")
@@ -1487,22 +1613,27 @@ def main(argv: list[str] | None = None) -> int:
         return _liveness_cli(p_live, args)
     try:
         if args.command == "doctor":
-            report = doctor(args.session)
+            report = doctor(args.session, caller=args.caller)
             if args.json:
                 print(json.dumps(report, ensure_ascii=False))
             else:
                 for key, value in report.items():
                     print(f"{key} = {json.dumps(value, ensure_ascii=False)}")
-            return 3 if report["errors"] else 0
+            return report["rc"] if args.caller else 3 if report["errors"] else 0
         if args.command in ("reconcile", "record-registry"):
-            from herdr_registry import reconcile, record_registry
+            from herdr_registry import ensure_caller_name, reconcile, record_registry
             if args.registry and not args.registry.is_absolute():
                 parser.error("--registry requires an absolute path")
             options = dict(herdr_bin=resolve_herdr_bin(), registry_path=args.registry)
             if args.command == "reconcile":
                 if args.exclusive and not args.apply:
                     parser.error("--exclusive requires --apply")
-                result = reconcile(args.session, apply=args.apply, exclusive=args.exclusive, **options)
+                options.update(apply=args.apply, exclusive=args.exclusive)
+                if args.ensure_caller_name is not None:
+                    result = ensure_caller_name(args.session, os.environ.get("HERDR_PANE_ID"),
+                                                args.ensure_caller_name, **options)
+                else:
+                    result = reconcile(args.session, **options)
             else:
                 result = record_registry(args.session, args.pane, **options)
             print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))

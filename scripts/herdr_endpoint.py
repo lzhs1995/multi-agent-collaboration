@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from typing import Any
 # Darwin sockaddr_un.sun_path[104] must also fit the terminating NUL.
 SUN_PATH_BYTES = 104
 JSON_LIMIT = 1024 * 1024
+STDERR_CLASSIFY_LIMIT = 4096
 
 
 class EndpointError(Exception):
@@ -25,8 +27,39 @@ class EndpointError(Exception):
         self.code = code
 
 
+def failure_code(stderr) -> str:
+    """Classify bounded diagnostics from a failed command, never returning its text."""
+    if not isinstance(stderr, (bytes, str)):
+        return "SOURCE_UNAVAILABLE"
+    sample = stderr[:STDERR_CLASSIFY_LIMIT]
+    if isinstance(sample, bytes):
+        sample = sample.decode("utf-8", "replace")
+    sample = sample.lower()
+    for pattern, code in (
+        (r"operation not permitted|permission ?denied|eperm|eacces|(?:errno|os error) (?:1|13)",
+         "CALLER_ACCESS_DENIED"),
+        (r"connection refused|econnrefused", "CONNECTION_REFUSED"),
+        (r"no such file or directory|enoent|socket missing", "SOCKET_MISSING"),
+        (r"timed out|timeout|etimedout", "TIMEOUT"),
+        (r"server[ _]not[ _]running", "SERVER_NOT_RUNNING"),
+    ):
+        if re.search(r"\b(?:" + pattern + r")\b", sample):
+            return code
+    return "SOURCE_UNAVAILABLE"
+
+
+def _os_failure(exc, fallback):
+    if isinstance(exc, PermissionError) or exc.errno in (errno.EPERM, errno.EACCES):
+        return "CALLER_ACCESS_DENIED"
+    if exc.errno == errno.ETIMEDOUT:
+        return "TIMEOUT"
+    if exc.errno == errno.ECONNREFUSED:
+        return "CONNECTION_REFUSED"
+    return fallback
+
+
 def read_bounded(argv, *, deadline, limit, env=None):
-    """Read at most limit bytes under the caller's monotonic deadline."""
+    """Drain both pipes under one deadline. Keep only the first 4 KiB of private stderr."""
     def remaining():
         seconds = deadline - time.monotonic()
         if seconds <= 0:
@@ -35,25 +68,38 @@ def read_bounded(argv, *, deadline, limit, env=None):
 
     remaining()
     data = bytearray()
-    with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, bufsize=0) as child:
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout, selectors.EVENT_READ)
-                while True:
-                    if not selector.select(remaining()):
-                        raise subprocess.TimeoutExpired(argv, 0)
-                    chunk = os.read(child.stdout.fileno(), min(65536, limit + 1 - len(data)))
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-                    if len(data) > limit:
-                        raise EndpointError("LIMIT_EXCEEDED")
-            if child.wait(timeout=remaining()):
-                raise EndpointError("SOURCE_UNAVAILABLE")
-        finally:
-            if child.poll() is None:
-                child.kill()
+    diagnostic = bytearray()
+    try:
+        with subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=0) as child:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(child.stdout, selectors.EVENT_READ)
+                    selector.register(child.stderr, selectors.EVENT_READ)
+                    while selector.get_map():
+                        ready = selector.select(remaining())
+                        if not ready:
+                            raise subprocess.TimeoutExpired(argv, 0)
+                        for key, _ in ready:
+                            out = key.fileobj is child.stdout
+                            size = min(65536, limit + 1 - len(data)) if out else 65536
+                            chunk = os.read(key.fd, size)
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                            elif out:
+                                data.extend(chunk)
+                                if len(data) > limit:
+                                    raise EndpointError("LIMIT_EXCEEDED")
+                            elif len(diagnostic) < STDERR_CLASSIFY_LIMIT:
+                                diagnostic.extend(chunk[:STDERR_CLASSIFY_LIMIT - len(diagnostic)])
+                rc = child.wait(timeout=remaining())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    except PermissionError:
+        raise EndpointError("CALLER_ACCESS_DENIED") from None
+    if rc:
+        raise EndpointError(failure_code(bytes(diagnostic)))
     return bytes(data)
 
 
@@ -118,7 +164,7 @@ def _socket_identity(path: str) -> tuple[int, int]:
     except FileNotFoundError as exc:
         raise EndpointError("SOCKET_MISSING") from exc
     except OSError as exc:
-        raise EndpointError("SOCKET_UNAVAILABLE") from exc
+        raise EndpointError(_os_failure(exc, "SOCKET_UNAVAILABLE")) from None
     return info.st_dev, info.st_ino
 
 
@@ -192,7 +238,7 @@ def _status(argv, env, runner, deadline):
                 raise EndpointError("TIMEOUT")
             result = runner(argv, env=env, timeout=remaining, capture_output=True, text=True, check=False)
             if result.returncode:
-                raise EndpointError("SOURCE_UNAVAILABLE")
+                raise EndpointError(failure_code(getattr(result, "stderr", None)))
             raw = result.stdout
             if isinstance(raw, str):
                 raw = raw.encode()
@@ -203,8 +249,10 @@ def _status(argv, env, runner, deadline):
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
     except subprocess.TimeoutExpired as exc:
         raise EndpointError("TIMEOUT") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise EndpointError("SOURCE_UNAVAILABLE") from exc
+    except OSError as exc:
+        raise EndpointError(_os_failure(exc, "SOURCE_UNAVAILABLE")) from None
+    except subprocess.SubprocessError:
+        raise EndpointError("SOURCE_UNAVAILABLE") from None
     except (ValueError, TypeError, AttributeError, RecursionError) as exc:
         raise EndpointError("INVALID_STATUS") from exc
 
